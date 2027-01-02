@@ -1,0 +1,391 @@
+///|
+const NONE : Int32 = -1
+
+///|
+const MAX_BYTES_UNBOUNDED : Int64 = 9_223_372_036_854_775_807L
+
+///|
+/// Outcome returned by `Lru::put`, `Lru::set_evicting`, `Sieve::put`, and
+/// `Sieve::set_evicting`, distinguishing a fresh insertion from a rejected
+/// oversized/negative/zero-capacity write.
+#derive(Debug, Eq)
+pub(all) enum PutOutcome[V] {
+  Inserted
+  Replaced(V)
+  Rejected
+}
+
+///|
+pub fn[V] PutOutcome::is_accepted(self : PutOutcome[V]) -> Bool {
+  match self {
+    Rejected => false
+    Inserted | Replaced(_) => true
+  }
+}
+
+///|
+pub fn[V] PutOutcome::replaced(self : PutOutcome[V]) -> V? {
+  match self {
+    Replaced(v) => Some(v)
+    Inserted | Rejected => None
+  }
+}
+
+///|
+/// Point-in-time occupancy and cumulative counter snapshot for an `Lru` or
+/// `Sieve` cache.
+#derive(Debug, Eq)
+pub(all) struct Stats {
+  entries : Int32
+  bytes : Int64
+  max_entries : Int32
+  max_bytes : Int64
+  hits : UInt64
+  misses : UInt64
+  evictions : UInt64
+  evicted_bytes : UInt64
+}
+
+///|
+/// Returns the cumulative hit ratio in `[0.0, 1.0]`, or `0.0` when no lookups
+/// have been recorded yet.
+pub fn Stats::hit_rate(self : Stats) -> Double {
+  let total = self.hits + self.misses
+  if total == 0UL {
+    0.0
+  } else {
+    self.hits.to_double() |> h => { h / total.to_double() }
+  }
+}
+
+///|
+/// Formats a concise single-line occupancy and counter summary.
+pub fn Stats::summary(self : Stats) -> String {
+  @fmt.format!(
+    "entries={}/{} bytes={}/{} hits={} misses={} evictions={}",
+    self.entries,
+    self.max_entries,
+    self.bytes,
+    self.max_bytes,
+    self.hits,
+    self.misses,
+    self.evictions,
+  )
+}
+
+///|
+priv struct Entry[K, V] {
+  key : K
+  mut value : V
+  mut bytes : Int64
+  mut prev : Int32
+  mut next : Int32
+}
+
+///|
+/// Slot state inside the contiguous LRU arena. Evicted and removed slots switch
+/// to `Vacant` immediately so references to `K` and `V` are released for GC.
+priv enum Slot[K, V] {
+  Occupied(Entry[K, V])
+  Vacant(Int32)
+}
+
+///|
+priv struct SieveEntry[K, V] {
+  key : K
+  mut value : V
+  mut bytes : Int64
+  mut prev : Int32
+  mut next : Int32
+  mut visited : Bool
+}
+
+///|
+/// Slot state inside the contiguous SIEVE arena. Evicted and removed slots
+/// switch to `Vacant` immediately so references to `K` and `V` are released.
+priv enum SieveSlot[K, V] {
+  Occupied(SieveEntry[K, V])
+  Vacant(Int32)
+}
+
+///|
+/// Bounded LRU cache backed by `Map[K, Int32]` and a contiguous arena
+/// doubly-linked list with an intrusive free list.
+///
+/// - `get` / `touch` / `demote` perform a single hash lookup and zero hash
+///   table mutations (O(1) integer index relinking).
+/// - Tracks both entry count (`Int32`) and overflow-safe byte budget (`Int64`).
+/// - Evicted and removed slots drop references immediately.
+/// - Eviction callbacks (`set_evicting` / `resize_evicting`) run strictly after
+///   all internal mutations finish, making reentrant calls safe.
+/// - Iterators (`iter_mru` / `iter_lru`) capture a structural generation guard
+///   and terminate safely if the cache is mutated mid-iteration.
+#@lru_gen.arena_cache(policy="lru", entry="Entry", slot="Slot")
+struct Lru[K, V] {
+  index : Map[K, Int32]
+  mut slots : Array[Slot[K, V]]
+  mut head : Int32
+  mut tail : Int32
+  mut free_head : Int32
+  mut active_len : Int32
+  mut max_entries : Int32
+  mut max_bytes : Int64
+  mut cur_bytes : Int64
+  mut generation : UInt64
+  mut hits : UInt64
+  mut misses : UInt64
+  mut evictions : UInt64
+  mut evicted_bytes : UInt64
+}
+
+///|
+/// Looks up `key`, promoting it to MRU on hit with a single hash lookup and no
+/// hash-table mutation. Updates `hits` / `misses`.
+pub fn[K : Eq + Hash, V] Lru::get(self : Lru[K, V], key : K) -> V? {
+  match self.index.get(key) {
+    Some(idx) => {
+      self.move_to_front(idx)
+      self.hits += 1UL
+      Some(self.entry_at(idx).value)
+    }
+    None => {
+      self.misses += 1UL
+      None
+    }
+  }
+}
+
+///|
+/// Promotes `key` to MRU position if present without changing counters.
+pub fn[K : Eq + Hash, V] Lru::touch(self : Lru[K, V], key : K) -> Unit {
+  if self.index.get(key) is Some(idx) {
+    self.move_to_front(idx)
+  }
+}
+
+///|
+/// Demotes `key` to LRU position if present without changing counters.
+pub fn[K : Eq + Hash, V] Lru::demote(self : Lru[K, V], key : K) -> Unit {
+  if self.index.get(key) is Some(idx) {
+    self.move_to_back(idx)
+  }
+}
+
+///|
+/// Bounded SIEVE cache (NSDI '24) backed by `Map[K, Int32]` and a contiguous
+/// arena doubly-linked list with an intrusive free list and lazy eviction hand.
+///
+/// - `get` performs a single hash lookup and flips a `visited` bit in place
+///   with zero linked-list relinking and zero generation invalidation.
+/// - Scan-resistant on skewed/Zipfian workloads: freshly inserted entries start
+///   unvisited and are evicted ahead of repeatedly accessed entries.
+/// - Shares the exact same `Int64` byte-budget accounting, `PutOutcome`,
+///   `Stats`, `compact()`, `retain()`, and reentrancy-safe deferred eviction
+///   callbacks as `Lru` via `#@lru_gen.arena_cache`.
+#@lru_gen.arena_cache(policy="sieve", entry="SieveEntry", slot="SieveSlot")
+struct Sieve[K, V] {
+  index : Map[K, Int32]
+  mut slots : Array[SieveSlot[K, V]]
+  mut head : Int32
+  mut tail : Int32
+  mut hand : Int32
+  mut free_head : Int32
+  mut active_len : Int32
+  mut max_entries : Int32
+  mut max_bytes : Int64
+  mut cur_bytes : Int64
+  mut generation : UInt64
+  mut hits : UInt64
+  mut misses : UInt64
+  mut evictions : UInt64
+  mut evicted_bytes : UInt64
+}
+
+///|
+/// Looks up `key`, marking its `visited` bit on hit with zero linked-list
+/// relinking and zero hash-table mutation. Updates `hits` / `misses`.
+pub fn[K : Eq + Hash, V] Sieve::get(self : Sieve[K, V], key : K) -> V? {
+  match self.index.get(key) {
+    Some(idx) => {
+      let e = self.entry_at(idx)
+      e.visited = true
+      self.hits += 1UL
+      Some(e.value)
+    }
+    None => {
+      self.misses += 1UL
+      None
+    }
+  }
+}
+
+///|
+/// Returns the current SIEVE `visited` bit for `key` without mutating state or
+/// counters.
+pub fn[K : Eq + Hash, V] Sieve::peek_visited(
+  self : Sieve[K, V],
+  key : K,
+) -> Bool? {
+  match self.index.get(key) {
+    Some(idx) => Some(self.entry_at(idx).visited)
+    None => None
+  }
+}
+
+///|
+/// Bulk-loads `(key, value, bytes)` triples into a bounded `Lru` cache,
+/// returning the count of accepted writes (`Inserted` or `Replaced`).
+#graft.specialize((String, Bytes), (String, String))
+#graft.export_mbt(
+  (String, Bytes) as warm_lru_bytes,
+  (String, String) as warm_lru_string,
+)
+pub fn[K : Eq + Hash, V] warm_lru(
+  cache : Lru[K, V],
+  entries : Array[(K, V, Int64)],
+) -> Int32 {
+  let mut accepted : Int32 = 0
+  for item in entries {
+    let (k, v, b) = item
+    if cache.put(k, v, bytes=b).is_accepted() {
+      accepted += 1
+    }
+  }
+  accepted
+}
+
+///|
+/// Bulk-loads `(key, value, bytes)` triples into a bounded `Sieve` cache,
+/// returning the count of accepted writes (`Inserted` or `Replaced`).
+#graft.specialize((String, Bytes), (String, String))
+#graft.export_mbt(
+  (String, Bytes) as warm_sieve_bytes,
+  (String, String) as warm_sieve_string,
+)
+pub fn[K : Eq + Hash, V] warm_sieve(
+  cache : Sieve[K, V],
+  entries : Array[(K, V, Int64)],
+) -> Int32 {
+  let mut accepted : Int32 = 0
+  for item in entries {
+    let (k, v, b) = item
+    if cache.put(k, v, bytes=b).is_accepted() {
+      accepted += 1
+    }
+  }
+  accepted
+}
+
+///|
+/// Monotonic logical clock used as an ambient `using`/`given` capability for
+/// deterministic TTL expiration and policy epoch tracking across all targets
+/// (`native`, `wasm-gc`, `js`) with zero OS/wall-clock dependencies.
+pub(all) struct LogicalClock {
+  mut now : UInt64
+}
+
+///|
+/// Creates a logical clock initialized at `start` (default `0UL`).
+pub fn LogicalClock::new(start~ : UInt64 = 0UL) -> LogicalClock {
+  { now: start, }
+}
+
+///|
+/// Returns the current logical epoch without advancing the clock.
+pub fn LogicalClock::now(self : LogicalClock) -> UInt64 {
+  self.now
+}
+
+///|
+const U64_MAX : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
+
+///|
+fn saturating_add_u64(a : UInt64, b : UInt64) -> UInt64 {
+  if b > U64_MAX - a {
+    U64_MAX
+  } else {
+    a + b
+  }
+}
+
+///|
+/// Advances the clock by `1UL` (saturating at `UInt64::max_value`) and returns
+/// the new epoch.
+pub fn LogicalClock::tick(self : LogicalClock) -> UInt64 {
+  self.now = saturating_add_u64(self.now, 1UL)
+  self.now
+}
+
+///|
+/// Advances the clock by `delta` ticks (saturating at `UInt64::max_value`) and
+/// returns the new epoch.
+pub fn LogicalClock::advance(self : LogicalClock, delta : UInt64) -> UInt64 {
+  self.now = saturating_add_u64(self.now, delta)
+  self.now
+}
+
+///|
+/// Cached payload tagged with an absolute expiration epoch (`expires_at`) and
+/// original insertion epoch (`inserted_at`).
+#derive(Eq, Debug)
+pub(all) struct TtlEntry[V] {
+  value : V
+  inserted_at : UInt64
+  expires_at : UInt64
+}
+
+///|
+/// Inserts `key -> value` into a TTL-backed `Lru` using the ambient
+/// `using (clock : LogicalClock)` epoch. Entries expire once
+/// `clock.now() >= saturating_add(inserted_at, ttl)`.
+///
+/// Replacing an already-expired entry returns `Inserted` rather than
+/// `Replaced(stale)`.
+pub fn[K : Eq + Hash, V] ttl_put(
+  cache : Lru[K, TtlEntry[V]],
+  key : K,
+  value : V,
+  ttl : UInt64,
+  bytes : Int64,
+) using (clock : LogicalClock) -> PutOutcome[V] {
+  let now = clock.now()
+  let entry : TtlEntry[V] = {
+    value,
+    inserted_at: now,
+    expires_at: saturating_add_u64(now, ttl),
+  }
+  match cache.put(key, entry, bytes~) {
+    Inserted => .Inserted
+    Replaced(old) =>
+      if now >= old.expires_at { .Inserted } else { .Replaced(old.value) }
+    Rejected => .Rejected
+  }
+}
+
+///|
+/// Looks up `key` in a TTL-backed `Lru` using the ambient
+/// `using (clock : LogicalClock)`. If the entry is expired
+/// (`clock.now() >= expires_at`), removes it immediately (without counting a
+/// capacity eviction) and returns `None`.
+pub fn[K : Eq + Hash, V] ttl_get(cache : Lru[K, TtlEntry[V]], key : K) using (
+  clock : LogicalClock,
+) -> V? {
+  let now = clock.now()
+  if cache.peek(key) is Some(entry) && now >= entry.expires_at {
+    let _ = cache.remove(key)
+  }
+  match cache.get(key) {
+    Some(entry) => Some(entry.value)
+    None => None
+  }
+}
+
+///|
+/// Removes all expired entries from `cache` as of `clock.now()`, returning
+/// the count of purged entries.
+pub fn[K : Eq + Hash, V] ttl_purge_expired(cache : Lru[K, TtlEntry[V]]) using (
+  clock : LogicalClock,
+) -> Int32 {
+  let now = clock.now()
+  cache.retain(fn(_k, entry) { now < entry.expires_at })
+}

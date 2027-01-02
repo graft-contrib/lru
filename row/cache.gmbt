@@ -1,0 +1,589 @@
+///|
+/// Type-level heterogeneous multi-bucket cache (`RowCache[R]`) over Graft
+/// `NamedTuple` rows (`#(users : User, glyphs : Glyph, shaders : Shader)` or
+/// per-bucket `(K, V)` schemas such as `#(users : (Int32, User), ...)`).
+///
+/// Shares a single coordinated `@lru.BudgetCoord` (`Int64` byte budget) across
+/// all buckets with exact global cross-bucket LRU eviction, compile-time
+/// bucket lookup by `Label`, unified `StatsOf[R]` row snapshots, transactional
+/// all-hit multi-bucket snapshots, and zero-macro `FromStruct[T]` schema
+/// construction and structural byte weighing.
+
+///|
+/// Match Type extracting a bucket's key type from schema entry `S`.
+/// A 2-tuple `(K, V)` declares an explicit key type `K` and value type `V`;
+/// any other type `V` defaults automatically to `String` keys.
+pub type BucketKey[S] = match S {
+  (K, _) => K
+  _ => String
+}
+
+///|
+/// Match Type extracting a bucket's value type from schema entry `S`.
+pub type BucketValue[S] = match S {
+  (_, V) => V
+  V => V
+}
+
+///|
+/// Direct Match Type projecting the schema entry of bucket `Name` in `R`, or
+/// emitting a `CompileError` when `Name` is absent from `R`.
+pub type BucketSpec[R : NamedTuple, Name : Label] = match R {
+  #() => CompileError["lru/row: unknown bucket ", Name]
+  #(K : S, ..Rest) => match LabelEq[Name, K] {
+    true => S
+    false => BucketSpec[Rest, Name]
+  }
+  Other => CompileError["lru/row: BucketSpec expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type projecting `BucketSpec[R, Name]` to `@lru.PutOutcome[V]`.
+pub type PutResultOf[R : NamedTuple, Name : Label] = match BucketSpec[R, Name] {
+  (_, V) => @lru.PutOutcome[V]
+  V => @lru.PutOutcome[V]
+}
+
+///|
+/// Match Type projecting `BucketSpec[R, Name]` to `Option[V]`.
+pub type OptValueOf[R : NamedTuple, Name : Label] = match BucketSpec[R, Name] {
+  (_, V) => V?
+  V => V?
+}
+
+///|
+/// Match Type projecting a schema entry `S` to its concrete `@lru.Bucket[K, V]`.
+pub type BucketFor[S] = match S {
+  (K, V) => @lru.Bucket[K, V]
+  V => @lru.Bucket[String, V]
+}
+
+///|
+/// Match Type mapping every field of `NamedTuple` schema `R` to its `@lru.Bucket`.
+pub type BucketsOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : S, ..Rest) => #(Name : BucketFor[S], ..BucketsOf[Rest])
+  Other => CompileError["lru/row: BucketsOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type mapping every bucket in `R` to `@lru.Stats`.
+pub type StatsOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : _, ..Rest) => #(Name : @lru.Stats, ..StatsOf[Rest])
+  Other => CompileError["lru/row: StatsOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type mapping every bucket in `R` to `Option[BucketValue[S]]`.
+pub type SnapshotOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : S, ..Rest) => #(Name : BucketValue[S]?, ..SnapshotOf[Rest])
+  Other => CompileError["lru/row: SnapshotOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type mapping every bucket in `R` to `BucketKey[S]`.
+pub type KeysOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : S, ..Rest) => #(Name : BucketKey[S], ..KeysOf[Rest])
+  Other => CompileError["lru/row: KeysOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type mapping every bucket in `R` to `BucketValue[S]`.
+pub type ValuesOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : S, ..Rest) => #(Name : BucketValue[S], ..ValuesOf[Rest])
+  Other => CompileError["lru/row: ValuesOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Match Type mapping every bucket in `R` to its per-bucket `Int32` capacity.
+pub type CapacitiesOf[R : NamedTuple] = match R {
+  #() => #()
+  #(Name : _, ..Rest) => #(Name : Int32, ..CapacitiesOf[Rest])
+  Other => CompileError["lru/row: CapacitiesOf expects a NamedTuple schema, got ", Other]
+}
+
+///|
+/// Nominal container holding the shared `@lru.BudgetCoord` and the typed
+/// `BucketsOf[R]` row for a heterogeneous multi-bucket cache.
+pub(all) struct RowCacheStore[B] {
+  budget : @lru.BudgetCoord
+  buckets : B
+}
+
+///|
+/// Match Type projecting a `NamedTuple` schema `R` to its coordinated
+/// multi-bucket cache `RowCacheStore[BucketsOf[R]]`.
+pub type RowCache[R : NamedTuple] = match R {
+  R2 : NamedTuple => RowCacheStore[BucketsOf[R2]]
+  Other => CompileError["lru/row: RowCache expects a NamedTuple schema, got ", Other]
+}
+
+///|
+#graft.monomorph
+fn[S] make_bucket_for(
+  max_entries : Int32,
+  coord : @lru.BudgetCoord,
+) -> BucketFor[S] {
+  (@lru.Bucket::new(max_entries, coord) : BucketFor[S])
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] build_buckets_uniform(
+  coord : @lru.BudgetCoord,
+  max_entries : Int32,
+) -> BucketsOf[R] {
+  #inline match R {
+    #() => {
+      ignore(coord)
+      ignore(max_entries)
+      #()
+    }
+    #(Name : S, ..Rest) =>
+      cons_named[Name](
+        make_bucket_for[S](max_entries, coord),
+        build_buckets_uniform[Rest](coord, max_entries),
+      )
+  }
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] build_buckets_with_caps(
+  coord : @lru.BudgetCoord,
+  caps : CapacitiesOf[R],
+) -> BucketsOf[R] {
+  #inline match R {
+    #() => {
+      ignore(coord)
+      ignore(caps)
+      #()
+    }
+    #(Name : S, ..Rest) => {
+      let (cap, rest_caps) = split_head(caps)
+      cons_named[Name](
+        make_bucket_for[S](cap, coord),
+        build_buckets_with_caps[Rest](coord, rest_caps),
+      )
+    }
+  }
+}
+
+///|
+/// Creates a heterogeneous multi-bucket `RowCache[R]` sharing a single
+/// `max_bytes` `Int64` budget across all buckets in `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] new_row_cache(
+  max_bytes : Int64,
+  max_entries_per_bucket : Int32,
+) -> RowCache[R] {
+  let budget = @lru.BudgetCoord::new(max_bytes)
+  let buckets = build_buckets_uniform[R](budget, max_entries_per_bucket)
+  RowCacheStore::{ budget, buckets, }
+}
+
+///|
+/// Creates a `RowCache[R]` with explicit per-bucket entry capacities `caps`
+/// (e.g., `#(users = 32, glyphs = 256, shaders = 16)`) sharing one global
+/// `max_bytes` budget.
+#graft.monomorph
+pub fn[R : NamedTuple] new_row_cache_with_caps(
+  max_bytes : Int64,
+  caps : CapacitiesOf[R],
+) -> RowCache[R] {
+  let budget = @lru.BudgetCoord::new(max_bytes)
+  let buckets = build_buckets_with_caps[R](budget, caps)
+  RowCacheStore::{ budget, buckets, }
+}
+
+///|
+/// Creates a `RowCache[FromStruct[T]]` directly from any accessible record
+/// `pub(all) struct` schema `T`.
+#graft.monomorph
+pub fn[T] new_struct_row_cache(
+  max_bytes : Int64,
+  max_entries_per_bucket : Int32,
+) -> RowCache[FromStruct[T]] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => new_row_cache[R](max_bytes, max_entries_per_bucket)
+    _ =>
+      @graft.compile_error!(
+        "new_struct_row_cache requires a record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Evicts the single globally least-recently-used entry across ALL buckets in
+/// `R`, returning `true` if an entry was evicted or `false` if every bucket is
+/// empty.
+#graft.monomorph
+pub fn[R : NamedTuple] row_evict_one_oldest(cache : RowCache[R]) -> Bool {
+  cache.budget.evict_one_oldest()
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple, Name : Label] get_bucket_in(
+  buckets : BucketsOf[R],
+) -> BucketFor[BucketSpec[R, Name]] {
+  #inline match R {
+    #() => @graft.compile_error!("lru/row: unknown bucket name")
+    #(K : S, ..Rest) => {
+      let (b, rest) = split_head(buckets)
+      #inline match LabelEq[Name, K] {
+        true => b
+        false => get_bucket_in[Rest, Name](rest)
+      }
+    }
+  }
+}
+
+///|
+/// Projects the strongly-typed bucket named `Name` from `cache` at compile
+/// time. Unknown bucket labels fail at compile time with `CompileError`.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_bucket(
+  cache : RowCache[R],
+) -> BucketFor[BucketSpec[R, Name]] {
+  get_bucket_in[R, Name](cache.buckets)
+}
+
+///|
+/// Inserts or replaces `key -> value` consuming `bytes` inside bucket `Name`,
+/// performing exact global cross-bucket LRU eviction across every bucket in `R`
+/// whenever the shared `Int64` byte budget would be exceeded.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_put(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+  value : BucketValue[BucketSpec[R, Name]],
+  bytes : Int64,
+) -> PutResultOf[R, Name] {
+  let bucket = get_bucket_in[R, Name](cache.buckets)
+  bucket.put(key, value, bytes~)
+}
+
+///|
+/// Inserts `key -> value` into bucket `Name`, computing `bytes` structurally
+/// at compile time via `measure_struct` (`FromStruct` + `All[..., @lru.Measurable]`)
+/// and enforcing the shared cross-bucket byte budget.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_put_measured(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+  value : BucketValue[BucketSpec[R, Name]],
+) -> PutResultOf[R, Name] where All[FromStruct[BucketValue[BucketSpec[R, Name]]], @lru.Measurable] {
+  let bytes = measure_struct[BucketValue[BucketSpec[R, Name]]](value)
+  row_put[R, Name](cache, key, value, bytes)
+}
+
+///|
+/// Looks up `key` in bucket `Name`, promoting it locally and updating its
+/// global cross-bucket LRU timestamp in O(1).
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_get(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+) -> OptValueOf[R, Name] {
+  let bucket = get_bucket_in[R, Name](cache.buckets)
+  bucket.get(key)
+}
+
+///|
+/// Peeks `key` in bucket `Name` without changing order, counters, or global
+/// LRU timestamp.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_peek(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+) -> OptValueOf[R, Name] {
+  let bucket = get_bucket_in[R, Name](cache.buckets)
+  bucket.peek(key)
+}
+
+///|
+/// Removes `key` from bucket `Name`, crediting its freed bytes back to the
+/// shared `@lru.BudgetCoord`.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_remove(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+) -> Bool {
+  let bucket = get_bucket_in[R, Name](cache.buckets)
+  bucket.remove(key)
+}
+
+///|
+/// Error-polymorphic (`raise?`) lazy compute + coordinated cross-bucket budget
+/// insertion for bucket `Name`.
+#graft.monomorph
+pub fn[R : NamedTuple, Name : Label] row_get_or_compute(
+  cache : RowCache[R],
+  key : BucketKey[BucketSpec[R, Name]],
+  compute : (BucketKey[BucketSpec[R, Name]]) -> (
+    BucketValue[BucketSpec[R, Name]],
+    Int64,
+  ) raise?,
+) -> BucketValue[BucketSpec[R, Name]] raise? {
+  let bucket = get_bucket_in[R, Name](cache.buckets)
+  match bucket.get(key) {
+    Some(v) => v
+    None => {
+      let (v, bytes) = compute(key)
+      let _ = row_put[R, Name](cache, key, v, bytes)
+      v
+    }
+  }
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] collect_stats_row(buckets : BucketsOf[R]) -> StatsOf[R] {
+  #inline match R {
+    #() => {
+      ignore(buckets)
+      #()
+    }
+    #(Name : S, ..Rest) => {
+      let (bucket, rest) = split_head(buckets)
+      cons_named[Name](bucket.stats(), collect_stats_row[Rest](rest))
+    }
+  }
+}
+
+///|
+/// Returns a typed `NamedTuple` row of `@lru.Stats` matching the exact bucket
+/// labels of `R` (`#(users : @lru.Stats, glyphs : @lru.Stats, ...)`).
+#graft.monomorph
+pub fn[R : NamedTuple] row_stats(cache : RowCache[R]) -> StatsOf[R] {
+  collect_stats_row[R](cache.buckets)
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] fold_summary(
+  buckets : BucketsOf[R],
+  bucket_count : Int32,
+  entries : Int32,
+  bytes : Int64,
+  hits : UInt64,
+  misses : UInt64,
+  bucket_evictions : UInt64,
+) -> (Int32, Int32, Int64, UInt64, UInt64, UInt64) {
+  #inline match R {
+    #() => (bucket_count, entries, bytes, hits, misses, bucket_evictions)
+    #(Name : S, ..Rest) => {
+      let (bucket, rest) = split_head(buckets)
+      let st = bucket.stats()
+      fold_summary[Rest](
+        rest,
+        bucket_count + 1,
+        entries + st.entries,
+        bytes + st.bytes,
+        hits + st.hits,
+        misses + st.misses,
+        bucket_evictions + st.evictions,
+      )
+    }
+  }
+}
+
+///|
+/// Computes a unified `@lru.RowSummary` across all buckets in `cache`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_summary(cache : RowCache[R]) -> @lru.RowSummary {
+  let (
+    bucket_count,
+    entries,
+    bytes,
+    hits,
+    misses,
+    bucket_evictions,
+  ) = fold_summary[R](cache.buckets, 0, 0, 0L, 0UL, 0UL, 0UL)
+  {
+    bucket_count,
+    entries,
+    bytes,
+    max_bytes: cache.budget.max_bytes(),
+    hits,
+    misses,
+    bucket_evictions,
+    cross_evictions: cache.budget.cross_evictions(),
+    cross_evicted_bytes: cache.budget.cross_evicted_bytes(),
+  }
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] push_bucket_names(out : Array[String]) -> Unit {
+  #inline match R {
+    #() => ()
+    #(Name : _, ..Rest) => {
+      out.push(label_name[Name]())
+      push_bucket_names[Rest](out)
+    }
+  }
+}
+
+///|
+/// Returns the compile-time bucket names of schema `R` in declaration order.
+#graft.monomorph
+pub fn[R : NamedTuple] row_bucket_names() -> Array[String] {
+  let out : Array[String] = []
+  push_bucket_names[R](out)
+  out
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] get_all_buckets(
+  buckets : BucketsOf[R],
+  keys : KeysOf[R],
+) -> SnapshotOf[R] {
+  #inline match R {
+    #() => {
+      ignore(buckets)
+      ignore(keys)
+      #()
+    }
+    #(Name : S, ..Rest) => {
+      let (bucket, rest_buckets) = split_head(buckets)
+      let (key, rest_keys) = split_head(keys)
+      cons_named[Name](
+        bucket.get(key),
+        get_all_buckets[Rest](rest_buckets, rest_keys),
+      )
+    }
+  }
+}
+
+///|
+/// Looks up one key per bucket in a single typed call, returning a `NamedTuple`
+/// of `Option`s (`#(users : User?, glyphs : Glyph?, shaders : Shader?)`).
+#graft.monomorph
+pub fn[R : NamedTuple] row_get_all(
+  cache : RowCache[R],
+  keys : KeysOf[R],
+) -> SnapshotOf[R] {
+  get_all_buckets[R](cache.buckets, keys)
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] sequence_snapshot(snap : SnapshotOf[R]) -> ValuesOf[R]? {
+  #inline match R {
+    #() => {
+      ignore(snap)
+      Some(#())
+    }
+    #(Name : S, ..Rest) => {
+      let (opt_v, rest_snap) = split_head(snap)
+      #inline match Rest {
+        #() => {
+          ignore(rest_snap)
+          match opt_v {
+            Some(v) => Some(cons_named[Name](v, #()))
+            None => None
+          }
+        }
+        _ =>
+          match (opt_v, sequence_snapshot[Rest](rest_snap)) {
+            (Some(v), Some(rest_vals)) => Some(cons_named[Name](v, rest_vals))
+            _ => None
+          }
+      }
+    }
+  }
+}
+
+///|
+/// Looks up one key per bucket and sequences the resulting `Option` row into
+/// `Some(#(users = u, glyphs = g, ...))` iff every bucket hits, or `None` if
+/// any bucket misses.
+#graft.monomorph
+pub fn[R : NamedTuple] row_get_all_present(
+  cache : RowCache[R],
+  keys : KeysOf[R],
+) -> ValuesOf[R]? {
+  let snap = get_all_buckets[R](cache.buckets, keys)
+  sequence_snapshot[R](snap)
+}
+
+///|
+/// Updates the shared global `max_bytes` budget (clamped to `>= 0`) and evicts
+/// globally least-recently-used entries across all buckets until the new limit
+/// is satisfied. Returns the number of entries evicted.
+#graft.monomorph
+pub fn[R : NamedTuple] row_resize(
+  cache : RowCache[R],
+  max_bytes : Int64,
+) -> Int32 {
+  cache.budget.set_max_bytes(max_bytes)
+  cache.budget.evict_for(0L)
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] compact_all_buckets(buckets : BucketsOf[R]) -> Unit {
+  #inline match R {
+    #() => ignore(buckets)
+    #(Name : S, ..Rest) => {
+      let (bucket, rest) = split_head(buckets)
+      bucket.compact()
+      compact_all_buckets[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Compacts every bucket's backing arena across `cache`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_compact(cache : RowCache[R]) -> Unit {
+  compact_all_buckets[R](cache.buckets)
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] clear_all_buckets(buckets : BucketsOf[R]) -> Unit {
+  #inline match R {
+    #() => ignore(buckets)
+    #(Name : S, ..Rest) => {
+      let (bucket, rest) = split_head(buckets)
+      bucket.clear()
+      clear_all_buckets[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Clears every bucket in `cache` and resets live byte usage to zero.
+#graft.monomorph
+pub fn[R : NamedTuple] row_clear(cache : RowCache[R]) -> Unit {
+  clear_all_buckets[R](cache.buckets)
+}
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] reset_all_stats(buckets : BucketsOf[R]) -> Unit {
+  #inline match R {
+    #() => ignore(buckets)
+    #(Name : S, ..Rest) => {
+      let (bucket, rest) = split_head(buckets)
+      bucket.reset_stats()
+      reset_all_stats[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Resets per-bucket and cross-bucket cumulative counters across `cache`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_reset_stats(cache : RowCache[R]) -> Unit {
+  reset_all_stats[R](cache.buckets)
+  cache.budget.reset_cross_stats()
+}

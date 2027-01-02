@@ -1,0 +1,533 @@
+///|
+/// Compile-time `const N` fixed-capacity (`FixedLru[K, V, Cap]`) and
+/// power-of-two sharded (`ShardedLru[K, V, Shards]`) LRU caches.
+///
+/// Capacity positivity (`Cap > 0`) and power-of-two shard counts
+/// (`Shards` in `2^0 ..= 2^16`, i.e., `1 ..= 65536`) are enforced at compile
+/// time via Match Types and `CompileError[...]`, enabling branchless bitmask
+/// shard routing (`hash & (Shards - 1)`) with zero runtime modulo or
+/// power-of-two checks.
+
+///|
+const I32_MAX : Int32 = 2_147_483_647
+
+///|
+const I64_MAX : Int64 = 9_223_372_036_854_775_807L
+
+///|
+const SHARD_U64_MAX : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
+
+///|
+fn saturating_add_i32(a : Int32, b : Int32) -> Int32 {
+  if b > 0 && a > I32_MAX - b {
+    I32_MAX
+  } else {
+    a + b
+  }
+}
+
+///|
+fn saturating_add_i64(a : Int64, b : Int64) -> Int64 {
+  if b > 0L && a > I64_MAX - b {
+    I64_MAX
+  } else {
+    a + b
+  }
+}
+
+///|
+fn saturating_add_u64_sharded(a : UInt64, b : UInt64) -> UInt64 {
+  if b > SHARD_U64_MAX - a {
+    SHARD_U64_MAX
+  } else {
+    a + b
+  }
+}
+
+///|
+/// Compile-time proof that a fixed capacity `Cap` is strictly positive (`> 0`).
+pub type CheckedCap[const Cap : Int] = match Cap <= 0 {
+  true => CompileError["lru/row: FixedLru capacity must be > 0, got ", Cap]
+  false => Cap
+}
+
+///|
+/// Compile-time power-of-two predicate over `const N : Int` (`2^0 ..= 2^16`),
+/// reducing in a single O(1) Match Type step.
+pub type IsPowerOfTwo[const N : Int] = match N {
+  1 => true
+  2 => true
+  4 => true
+  8 => true
+  16 => true
+  32 => true
+  64 => true
+  128 => true
+  256 => true
+  512 => true
+  1024 => true
+  2048 => true
+  4096 => true
+  8192 => true
+  16384 => true
+  32768 => true
+  65536 => true
+  _ => false
+}
+
+///|
+/// Compile-time proof that a shard count `Shards` is a positive power of two
+/// in `2^0 ..= 2^16` (`1, 2, 4, ..., 65536`), rejecting non-positive,
+/// non-power-of-two, or out-of-range counts with a caller-facing `CompileError`.
+pub type CheckedShards[const Shards : Int] = match IsPowerOfTwo[Shards] {
+  true => Shards
+  false => CompileError["lru/row: ShardedLru shard count must be a power of two in 1..=65536, got ", Shards]
+}
+
+///|
+/// Opaque backing store for a compile-time fixed-capacity `FixedLru[K, V, Cap]`.
+/// Private fields prevent callers from resizing the underlying `Lru` and
+/// breaking the static `Cap` invariant.
+struct FixedStore[K, V] {
+  cache : @lru.Lru[K, V]
+  fixed_cap : Int32
+}
+
+///|
+#doc(hidden)
+pub fn[K : Eq + Hash, V] FixedStore::make(
+  cap : Int32,
+  max_bytes : Int64,
+) -> FixedStore[K, V] {
+  let safe_cap = if cap < 1 { 1 } else { cap }
+  { cache: @lru.Lru::new(safe_cap, max_bytes~), fixed_cap: safe_cap, }
+}
+
+///|
+pub fn[K, V] FixedStore::capacity(self : FixedStore[K, V]) -> Int32 {
+  self.fixed_cap
+}
+
+///|
+pub fn[K : Eq + Hash, V] FixedStore::put(
+  self : FixedStore[K, V],
+  key : K,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] {
+  self.cache.put(key, value, bytes~)
+}
+
+///|
+pub fn[K : Eq + Hash, V] FixedStore::get(
+  self : FixedStore[K, V],
+  key : K,
+) -> V? {
+  self.cache.get(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] FixedStore::peek(
+  self : FixedStore[K, V],
+  key : K,
+) -> V? {
+  self.cache.peek(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] FixedStore::remove(
+  self : FixedStore[K, V],
+  key : K,
+) -> Bool {
+  self.cache.remove(key)
+}
+
+///|
+pub fn[K, V] FixedStore::clear(self : FixedStore[K, V]) -> Unit {
+  self.cache.clear()
+}
+
+///|
+pub fn[K, V] FixedStore::stats(self : FixedStore[K, V]) -> @lru.Stats {
+  self.cache.stats()
+}
+
+///|
+/// Compile-time fixed-capacity LRU cache type whose capacity `Cap > 0` is
+/// verified statically by `CheckedCap[Cap]`.
+pub type FixedLru[K, V, const Cap : Int] = match CheckedCap[Cap] {
+  _ => FixedStore[K, V]
+}
+
+///|
+/// Opaque backing store for a compile-time power-of-two `ShardedLru[K, V, Shards]`.
+/// Private fields prevent constructing mismatched `shards`/`mask` values.
+struct ShardedStore[K, V] {
+  shards : FixedArray[@lru.Lru[K, V]]
+  mask : Int32
+}
+
+///|
+#doc(hidden)
+pub fn[K : Eq + Hash, V] ShardedStore::make(
+  count : Int32,
+  per_shard_entries : Int32,
+  per_shard_bytes : Int64,
+) -> ShardedStore[K, V] {
+  let safe_count = if count < 1 || (count & (count - 1)) != 0 {
+    1
+  } else {
+    count
+  }
+  let shards = FixedArray::makei(
+    safe_count,
+    fn(_i) { @lru.Lru::new(per_shard_entries, max_bytes=per_shard_bytes) },
+  )
+  { shards, mask: safe_count - 1, }
+}
+
+///|
+pub fn[K, V] ShardedStore::shard_count(self : ShardedStore[K, V]) -> Int32 {
+  self.shards.length()
+}
+
+///|
+pub fn[K : Hash, V] ShardedStore::shard_index(
+  self : ShardedStore[K, V],
+  key : K,
+) -> Int32 {
+  key.hash() & self.mask
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::put(
+  self : ShardedStore[K, V],
+  key : K,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] {
+  let idx = Hash::hash(key) & self.mask
+  self.shards[idx].put(key, value, bytes~)
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::get(
+  self : ShardedStore[K, V],
+  key : K,
+) -> V? {
+  let idx = Hash::hash(key) & self.mask
+  self.shards[idx].get(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::peek(
+  self : ShardedStore[K, V],
+  key : K,
+) -> V? {
+  let idx = Hash::hash(key) & self.mask
+  self.shards[idx].peek(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::remove(
+  self : ShardedStore[K, V],
+  key : K,
+) -> Bool {
+  let idx = Hash::hash(key) & self.mask
+  self.shards[idx].remove(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::get_or_insert(
+  self : ShardedStore[K, V],
+  key : K,
+  compute : () -> (V, Int64) raise?,
+) -> V raise? {
+  let idx = Hash::hash(key) & self.mask
+  self.shards[idx].get_or_insert(key, compute)
+}
+
+///|
+pub fn[K, V] ShardedStore::clear(self : ShardedStore[K, V]) -> Unit {
+  for shard in self.shards {
+    shard.clear()
+  }
+}
+
+///|
+pub fn[K : Eq + Hash, V] ShardedStore::compact(
+  self : ShardedStore[K, V],
+) -> Unit {
+  for shard in self.shards {
+    shard.compact()
+  }
+}
+
+///|
+/// Aggregates occupancy and cumulative counter `Stats` across all shards with
+/// saturating arithmetic so unbounded byte budgets or large per-shard limits
+/// never wrap negative.
+pub fn[K, V] ShardedStore::stats(self : ShardedStore[K, V]) -> @lru.Stats {
+  let mut entries : Int32 = 0
+  let mut bytes : Int64 = 0L
+  let mut max_entries : Int32 = 0
+  let mut max_bytes : Int64 = 0L
+  let mut hits : UInt64 = 0UL
+  let mut misses : UInt64 = 0UL
+  let mut evictions : UInt64 = 0UL
+  let mut evicted_bytes : UInt64 = 0UL
+  for shard in self.shards {
+    let st = shard.stats()
+    entries = saturating_add_i32(entries, st.entries)
+    bytes = saturating_add_i64(bytes, st.bytes)
+    max_entries = saturating_add_i32(max_entries, st.max_entries)
+    max_bytes = saturating_add_i64(max_bytes, st.max_bytes)
+    hits = saturating_add_u64_sharded(hits, st.hits)
+    misses = saturating_add_u64_sharded(misses, st.misses)
+    evictions = saturating_add_u64_sharded(evictions, st.evictions)
+    evicted_bytes = saturating_add_u64_sharded(evicted_bytes, st.evicted_bytes)
+  }
+  {
+    entries,
+    bytes,
+    max_entries,
+    max_bytes,
+    hits,
+    misses,
+    evictions,
+    evicted_bytes,
+  }
+}
+
+///|
+pub fn[K, V] ShardedStore::distribution(
+  self : ShardedStore[K, V],
+) -> Array[Int32] {
+  let counts : Array[Int32] = Array(capacity=self.shards.length())
+  for shard in self.shards {
+    counts.push(shard.length())
+  }
+  counts
+}
+
+///|
+/// Compile-time power-of-two sharded LRU cache type whose shard count `Shards`
+/// is statically proven to be in `2^0 ..= 2^16` by `CheckedShards[Shards]`.
+pub type ShardedLru[K, V, const Shards : Int] = match CheckedShards[Shards] {
+  _ => ShardedStore[K, V]
+}
+
+///|
+/// Creates a `FixedLru[K, V, Cap]` with compile-time verified positive capacity
+/// `Cap` and `max_bytes` `Int64` byte budget.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Cap : Int] fixed_new(
+  max_bytes : Int64,
+) -> FixedLru[K, V, Cap] {
+  #inline match Cap <= 0 {
+    true => @graft.compile_error!("lru/row: FixedLru capacity must be > 0")
+    false => FixedStore::make(const_int[Cap](), max_bytes)
+  }
+}
+
+///|
+/// Returns the compile-time fixed capacity `Cap` of `cache` as a folded `Int32`
+/// constant.
+#graft.monomorph
+pub fn[K, V, const Cap : Int] fixed_capacity(
+  cache : FixedLru[K, V, Cap],
+) -> Int32 {
+  ignore(cache)
+  const_int[Cap]()
+}
+
+///|
+/// Inserts or replaces `key -> value` consuming `bytes` in `FixedLru[K, V, Cap]`.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Cap : Int] fixed_put(
+  cache : FixedLru[K, V, Cap],
+  key : K,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] {
+  cache.put(key, value, bytes)
+}
+
+///|
+/// Looks up `key` in `FixedLru[K, V, Cap]`, promoting it to MRU on hit.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Cap : Int] fixed_get(
+  cache : FixedLru[K, V, Cap],
+  key : K,
+) -> V? {
+  cache.get(key)
+}
+
+///|
+/// Peeks `key` in `FixedLru[K, V, Cap]` without mutating order or counters.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Cap : Int] fixed_peek(
+  cache : FixedLru[K, V, Cap],
+  key : K,
+) -> V? {
+  cache.peek(key)
+}
+
+///|
+/// Removes `key` from `FixedLru[K, V, Cap]`.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Cap : Int] fixed_remove(
+  cache : FixedLru[K, V, Cap],
+  key : K,
+) -> Bool {
+  cache.remove(key)
+}
+
+///|
+/// Clears all entries from `FixedLru[K, V, Cap]`.
+#graft.monomorph
+pub fn[K, V, const Cap : Int] fixed_clear(cache : FixedLru[K, V, Cap]) -> Unit {
+  cache.clear()
+}
+
+///|
+/// Returns point-in-time occupancy and counter `Stats` for `FixedLru[K, V, Cap]`.
+#graft.monomorph
+pub fn[K, V, const Cap : Int] fixed_stats(
+  cache : FixedLru[K, V, Cap],
+) -> @lru.Stats {
+  cache.stats()
+}
+
+///|
+/// Creates a `ShardedLru[K, V, Shards]` with `Shards` independent LRU shards,
+/// where `Shards` is proven to be a power of two in `1..=65536` at compile time.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_new(
+  per_shard_entries : Int32,
+  per_shard_bytes : Int64,
+) -> ShardedLru[K, V, Shards] {
+  #inline match IsPowerOfTwo[Shards] {
+    true =>
+      ShardedStore::make(
+        const_int[Shards](),
+        per_shard_entries,
+        per_shard_bytes,
+      )
+    false =>
+      @graft.compile_error!(
+        "lru/row: ShardedLru shard count must be a power of two in 1..=65536",
+      )
+  }
+}
+
+///|
+/// Returns the compile-time shard count `Shards` as a folded `Int32` constant.
+#graft.monomorph
+pub fn[K, V, const Shards : Int] sharded_count(
+  cache : ShardedLru[K, V, Shards],
+) -> Int32 {
+  ignore(cache)
+  const_int[Shards]()
+}
+
+///|
+/// Computes the deterministic shard index in `0..<Shards` via branchless
+/// bitmasking (`key.hash() & (Shards - 1)`).
+#graft.monomorph
+pub fn[K : Hash, V, const Shards : Int] sharded_index(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+) -> Int32 {
+  cache.shard_index(key)
+}
+
+///|
+/// Inserts or replaces `key -> value` consuming `bytes` into its routed shard.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_put(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] {
+  cache.put(key, value, bytes)
+}
+
+///|
+/// Looks up `key` in its routed shard, promoting it to MRU on hit.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_get(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+) -> V? {
+  cache.get(key)
+}
+
+///|
+/// Peeks `key` in its routed shard without mutating order or counters.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_peek(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+) -> V? {
+  cache.peek(key)
+}
+
+///|
+/// Removes `key` from its routed shard.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_remove(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+) -> Bool {
+  cache.remove(key)
+}
+
+///|
+/// Error-polymorphic (`raise?`) lookup-or-insert into the routed shard.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_get_or_insert(
+  cache : ShardedLru[K, V, Shards],
+  key : K,
+  compute : () -> (V, Int64) raise?,
+) -> V raise? {
+  cache.get_or_insert(key, compute)
+}
+
+///|
+/// Clears all entries across every shard.
+#graft.monomorph
+pub fn[K, V, const Shards : Int] sharded_clear(
+  cache : ShardedLru[K, V, Shards],
+) -> Unit {
+  cache.clear()
+}
+
+///|
+/// Compacts every shard's backing arena.
+#graft.monomorph
+pub fn[K : Eq + Hash, V, const Shards : Int] sharded_compact(
+  cache : ShardedLru[K, V, Shards],
+) -> Unit {
+  cache.compact()
+}
+
+///|
+/// Aggregates occupancy and cumulative counter `Stats` across all `Shards`
+/// shards in a single pass using saturating arithmetic.
+#graft.monomorph
+pub fn[K, V, const Shards : Int] sharded_stats(
+  cache : ShardedLru[K, V, Shards],
+) -> @lru.Stats {
+  cache.stats()
+}
+
+///|
+/// Returns the live entry count of each shard in index order `0..<Shards`.
+#graft.monomorph
+pub fn[K, V, const Shards : Int] sharded_distribution(
+  cache : ShardedLru[K, V, Shards],
+) -> Array[Int32] {
+  cache.distribution()
+}

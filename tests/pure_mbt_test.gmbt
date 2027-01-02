@@ -1,0 +1,43 @@
+///|
+/// Cross-package consumer test verifying root `graft-contrib/lru` builds
+/// across packages, including `Lru`, `Sieve`, `Stats`, `export_mbt` `warm_*`,
+/// and `using`/`given` `LogicalClock` + `BudgetCoord` contexts.
+test "cross-package consumer uses Lru, Sieve, Stats, export_mbt warm_*, and ambient clock/budget" {
+  let lru : @lru.Lru[String, Bytes] = @lru.Lru::new(4, max_bytes=16L)
+  let n1 = @lru.warm_lru_bytes(
+    lru,
+    [("a", b"\x01\x02", 4L), ("b", b"\x03\x04", 4L), ("too_big", b"\xFF", 32L)],
+  )
+  assert_eq(n1, 2)
+  assert_eq(lru.get("a"), Some(b"\x01\x02"))
+  assert_eq(lru.stats().hit_rate(), 1.0)
+
+  let sieve : @lru.Sieve[String, String] = @lru.Sieve::new(2, max_bytes=32L)
+  let n2 = @lru.warm_sieve_string(
+    sieve,
+    [("hot", "v1", 8L), ("cold", "v2", 8L)],
+  )
+  assert_eq(n2, 2)
+  assert_eq(sieve.get("hot"), Some("v1"))
+  assert_eq(sieve.put("scan", "v3", bytes=8L), @lru.Inserted)
+  assert_eq(sieve.peek("hot"), Some("v1"))
+  assert_eq(sieve.peek("cold"), None)
+
+  // Ambient `using`/`given` LogicalClock TTL cache
+  given clock : @lru.LogicalClock = @lru.LogicalClock::new(start=100UL)
+  let ttl_cache : @lru.Lru[String, @lru.TtlEntry[Int32]] = @lru.Lru::new(
+    4,
+    max_bytes=64L,
+  )
+  assert_eq(@lru.ttl_put(ttl_cache, "session", 42, 10UL, 8L), @lru.Inserted)
+  assert_eq(@lru.ttl_get(ttl_cache, "session"), Some(42))
+  let _ = clock.advance(10UL)
+  assert_eq(@lru.ttl_get(ttl_cache, "session"), None)
+  assert_true(ttl_cache.is_empty())
+
+  // Ambient `using`/`given` BudgetCoord bucket opener
+  given coord : @lru.BudgetCoord = @lru.BudgetCoord::new(64L)
+  let bucket : @lru.Bucket[String, Int32] = @lru.open_bucket(4, 32L)
+  assert_eq(bucket.put("k", 7, bytes=16L), @lru.Inserted)
+  assert_eq(coord.total_bytes(), 16L)
+}

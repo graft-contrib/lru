@@ -1,0 +1,5 @@
+import {
+  "graft-contrib/lru",
+} for "test"
+
+pkgtype(kind: "library")

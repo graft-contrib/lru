@@ -1,0 +1,610 @@
+///|
+/// Tests covering `const N` `FixedLru` & power-of-two `ShardedLru` (including
+/// negative hashes and saturating stats), associated-type `Evictor` binding
+/// (`LruEvictor`, `LfuEvictor`, `DecayingLfuEvictor`, `TtlEvictor`, plus a
+/// custom downstream `Evictor`), ambient clock soundness, `FromStruct[T]` +
+/// `All[R, CacheKey]` composite multi-field keys, and variadic `Fn[Args, Out]`
+/// memoization.
+
+///|
+/// Plain record struct with ZERO `Eq` or `Hash` impls — used directly as a
+/// composite cache key via `FromStruct[T]` + `All[..., CacheKey]`.
+pub(all) struct QueryKey {
+  tenant : String
+  region : String
+  page : Int32
+  tag : String?
+}
+
+///|
+/// Plain record struct for `memoize_fn_measured` testing both `CacheKey` args
+/// and `Measurable` struct return weighing simultaneously.
+#derive(Eq, Debug)
+pub(all) struct PageResult {
+  title : String
+  body : Bytes
+  status : Int32
+}
+
+///|
+priv suberror MemoErr {
+  InvalidInput(String)
+}
+
+///|
+/// Key with explicit controlled hash output to verify branchless bitmask
+/// routing on negative hashes (`-1`, `Int::min_value()`).
+#derive(Eq)
+priv struct FixedHashKey {
+  id : Int32
+  forced_hash : Int32
+}
+
+///|
+impl Hash for FixedHashKey with hash_combine(self, hasher) {
+  hasher.combine_int(self.forced_hash)
+}
+
+///|
+impl Hash for FixedHashKey with hash(self) {
+  self.forced_hash
+}
+
+///|
+/// Custom downstream `Evictor` proving open cross-package `#graft.monomorph`
+/// policy binding: always evicts the heaviest byte-weight entry first,
+/// breaking ties by oldest internal access sequence.
+priv struct WeightFirstEvictor {}
+
+///|
+fn WeightFirstEvictor::admit(
+  _self : WeightFirstEvictor,
+  weight : Int64,
+  seq : UInt64,
+  _now : UInt64,
+) -> #(weight : Int64, seq : UInt64) {
+  #(weight~, seq~)
+}
+
+///|
+fn WeightFirstEvictor::on_hit(
+  _self : WeightFirstEvictor,
+  meta : #(weight : Int64, seq : UInt64),
+  seq : UInt64,
+  _now : UInt64,
+) -> #(weight : Int64, seq : UInt64) {
+  #(weight = meta.weight, seq~)
+}
+
+///|
+fn WeightFirstEvictor::is_expired(
+  _self : WeightFirstEvictor,
+  _meta : #(weight : Int64, seq : UInt64),
+  _now : UInt64,
+) -> Bool {
+  false
+}
+
+///|
+fn WeightFirstEvictor::evict_cost(
+  _self : WeightFirstEvictor,
+  meta : #(weight : Int64, seq : UInt64),
+  _seq : UInt64,
+) -> #(weight : Int64, seq : UInt64) {
+  meta
+}
+
+///|
+fn WeightFirstEvictor::prefers_evict(
+  _self : WeightFirstEvictor,
+  candidate : #(weight : Int64, seq : UInt64),
+  incumbent : #(weight : Int64, seq : UInt64),
+) -> Bool {
+  candidate.weight > incumbent.weight ||
+  (candidate.weight == incumbent.weight && candidate.seq < incumbent.seq)
+}
+
+///|
+impl @row.Evictor for WeightFirstEvictor {
+  type EntryMeta = #(weight : Int64, seq : UInt64)
+  type Cost = #(weight : Int64, seq : UInt64)
+  fn admit(
+    self : WeightFirstEvictor,
+    weight : Int64,
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(weight : Int64, seq : UInt64) {
+    WeightFirstEvictor::admit(self, weight, seq, now)
+  }
+  fn on_hit(
+    self : WeightFirstEvictor,
+    meta : #(weight : Int64, seq : UInt64),
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(weight : Int64, seq : UInt64) {
+    WeightFirstEvictor::on_hit(self, meta, seq, now)
+  }
+  fn is_expired(
+    self : WeightFirstEvictor,
+    meta : #(weight : Int64, seq : UInt64),
+    now : UInt64,
+  ) -> Bool {
+    WeightFirstEvictor::is_expired(self, meta, now)
+  }
+  fn evict_cost(
+    self : WeightFirstEvictor,
+    meta : #(weight : Int64, seq : UInt64),
+    seq : UInt64,
+  ) -> #(weight : Int64, seq : UInt64) {
+    WeightFirstEvictor::evict_cost(self, meta, seq)
+  }
+  fn prefers_evict(
+    self : WeightFirstEvictor,
+    candidate : #(weight : Int64, seq : UInt64),
+    incumbent : #(weight : Int64, seq : UInt64),
+  ) -> Bool {
+    WeightFirstEvictor::prefers_evict(self, candidate, incumbent)
+  }
+}
+
+///|
+test "lru/row: const N FixedLru and power-of-two ShardedLru caches" {
+  // Compile-time positive FixedLru[String, Int32, 3]
+  let fixed = @row.fixed_new[String, Int32, 3](64L)
+  assert_eq(@row.fixed_capacity[String, Int32, 3](fixed), 3)
+  assert_eq(@row.fixed_put[String, Int32, 3](fixed, "a", 1, 16L), @lru.Inserted)
+  assert_eq(@row.fixed_put[String, Int32, 3](fixed, "b", 2, 16L), @lru.Inserted)
+  assert_eq(@row.fixed_put[String, Int32, 3](fixed, "c", 3, 16L), @lru.Inserted)
+  assert_eq(@row.fixed_get[String, Int32, 3](fixed, "a"), Some(1))
+  // 4th insert evicts "b" (oldest)
+  assert_eq(@row.fixed_put[String, Int32, 3](fixed, "d", 4, 16L), @lru.Inserted)
+  assert_eq(@row.fixed_peek[String, Int32, 3](fixed, "b"), None)
+  assert_eq(@row.fixed_peek[String, Int32, 3](fixed, "a"), Some(1))
+  assert_true(@row.fixed_remove[String, Int32, 3](fixed, "c"))
+  let fst = @row.fixed_stats[String, Int32, 3](fixed)
+  assert_eq(fst.entries, 2)
+  assert_eq(fst.max_entries, 3)
+  assert_eq(fst.evictions, 1UL)
+  @row.fixed_clear[String, Int32, 3](fixed)
+  assert_eq(@row.fixed_stats[String, Int32, 3](fixed).entries, 0)
+
+  // Compile-time power-of-two ShardedLru[Int32, Int32, 8]
+  let sharded = @row.sharded_new[Int32, Int32, 8](32, 1024L)
+  assert_eq(@row.sharded_count[Int32, Int32, 8](sharded), 8)
+  for i in 0..<128 {
+    let idx = @row.sharded_index[Int32, Int32, 8](sharded, i)
+    assert_true(idx >= 0 && idx < 8)
+    assert_eq(
+      @row.sharded_put[Int32, Int32, 8](sharded, i, i * 10, 8L),
+      @lru.Inserted,
+    )
+  }
+  let dist = @row.sharded_distribution[Int32, Int32, 8](sharded)
+  assert_eq(dist.length(), 8)
+  let mut sum_dist : Int32 = 0
+  for n in dist {
+    sum_dist += n
+  }
+  assert_eq(sum_dist, 128)
+  assert_eq(@row.sharded_get[Int32, Int32, 8](sharded, 42), Some(420))
+  assert_eq(@row.sharded_peek[Int32, Int32, 8](sharded, 42), Some(420))
+  assert_true(@row.sharded_remove[Int32, Int32, 8](sharded, 42))
+  assert_eq(@row.sharded_peek[Int32, Int32, 8](sharded, 42), None)
+
+  // Error-polymorphic sharded_get_or_insert (pure and raising)
+  let loaded = @row.sharded_get_or_insert[Int32, Int32, 8](
+    sharded,
+    999,
+    fn() { (9990, 8L) },
+  )
+  assert_eq(loaded, 9990)
+  let mut raised = false
+  let _ = @row.sharded_get_or_insert[Int32, Int32, 8](
+    sharded,
+    1000,
+    fn() -> (Int32, Int64) raise MemoErr {
+      let _ = 0
+      raise InvalidInput("bad")
+    },
+  ) catch {
+    InvalidInput(_) => {
+      raised = true
+      0
+    }
+  }
+  assert_true(raised)
+
+  let sst = @row.sharded_stats[Int32, Int32, 8](sharded)
+  assert_eq(sst.entries, 128)
+  assert_eq(sst.bytes, 1024L)
+  assert_eq(sst.max_entries, 256)
+  @row.sharded_compact[Int32, Int32, 8](sharded)
+  @row.sharded_clear[Int32, Int32, 8](sharded)
+  assert_eq(@row.sharded_stats[Int32, Int32, 8](sharded).entries, 0)
+
+  // Single-shard edge case (1 is 2^0)
+  let single = @row.sharded_new[String, Int32, 1](2, 64L)
+  assert_eq(@row.sharded_count[String, Int32, 1](single), 1)
+  assert_eq(@row.sharded_index[String, Int32, 1](single, "any"), 0)
+  assert_eq(
+    @row.sharded_put[String, Int32, 1](single, "k", 7, 4L),
+    @lru.Inserted,
+  )
+  assert_eq(@row.sharded_get[String, Int32, 1](single, "k"), Some(7))
+}
+
+///|
+test "lru/row: ShardedLru negative hashes (-1, Int::min_value) and saturating sharded_stats" {
+  let sharded = @row.sharded_new[FixedHashKey, String, 8](4, 256L)
+  let k_neg1 : FixedHashKey = { id: 1, forced_hash: -1, }
+  let k_min : FixedHashKey = { id: 2, forced_hash: -2_147_483_648, }
+  let k_neg7 : FixedHashKey = { id: 3, forced_hash: -7, }
+  // -1 & 7 == 7, Int::min_value() & 7 == 0, -7 & 7 == 1
+  assert_eq(@row.sharded_index[FixedHashKey, String, 8](sharded, k_neg1), 7)
+  assert_eq(@row.sharded_index[FixedHashKey, String, 8](sharded, k_min), 0)
+  assert_eq(@row.sharded_index[FixedHashKey, String, 8](sharded, k_neg7), 1)
+  assert_eq(
+    @row.sharded_put[FixedHashKey, String, 8](sharded, k_neg1, "neg1", 8L),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.sharded_put[FixedHashKey, String, 8](sharded, k_min, "min", 8L),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.sharded_get[FixedHashKey, String, 8](sharded, k_neg1),
+    Some("neg1"),
+  )
+  assert_eq(
+    @row.sharded_get[FixedHashKey, String, 8](sharded, k_min),
+    Some("min"),
+  )
+
+  // Saturating sharded_stats: 2 shards with unbounded Int64 max_bytes and
+  // large per_shard_entries must saturate instead of wrapping negative.
+  let max_i64 : Int64 = 9_223_372_036_854_775_807L
+  let huge = @row.sharded_new[Int32, Int32, 2](1_500_000_000, max_i64)
+  let st = @row.sharded_stats[Int32, Int32, 2](huge)
+  assert_eq(st.max_entries, 2_147_483_647)
+  assert_eq(st.max_bytes, max_i64)
+}
+
+///|
+test "lru/row: AssocTrait Evictor specialization (LRU, LFU, DecayingLFU, TTL, and custom WeightFirstEvictor)" {
+  given clock : @lru.LogicalClock = @lru.LogicalClock::new(start=10UL)
+
+  // LruEvictor: oldest internal access sequence evicted first, clock untouched
+  let lru_c = @row.evicting_new(@row.LruEvictor::{ }, 2, 64L)
+  assert_eq(@row.evicting_put(lru_c, "a", 1, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_put(lru_c, "b", 2, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_get(lru_c, "a"), Some(1))
+  assert_eq(@row.evicting_put(lru_c, "c", 3, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_peek(lru_c, "b"), None)
+  assert_eq(@row.evicting_peek(lru_c, "a"), Some(1))
+  assert_eq(@row.evicting_peek(lru_c, "c"), Some(3))
+  assert_eq(clock.now(), 10UL)
+
+  // LfuEvictor: lowest frequency evicted, tie broken by oldest sequence
+  let lfu_c = @row.evicting_new(@row.LfuEvictor::{ }, 2, 64L)
+  assert_eq(@row.evicting_put(lfu_c, "hot", 10, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_put(lfu_c, "warm", 20, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_get(lfu_c, "hot"), Some(10))
+  assert_eq(@row.evicting_get(lfu_c, "hot"), Some(10))
+  assert_eq(@row.evicting_put(lfu_c, "new", 30, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_peek(lfu_c, "warm"), None)
+  assert_eq(@row.evicting_peek(lfu_c, "hot"), Some(10))
+  assert_eq(@row.evicting_peek(lfu_c, "new"), Some(30))
+
+  // DecayingLfuEvictor: resists short scan bursts AND evicts stale hot keys
+  let dlfu_ev = @row.DecayingLfuEvictor::new(max_freq=4UL, half_life=4UL)
+  assert_eq(dlfu_ev.max_freq(), 4UL)
+  assert_eq(dlfu_ev.half_life(), 4UL)
+  let dlfu_c = @row.evicting_new(dlfu_ev, 2, 64L)
+  assert_eq(@row.evicting_put(dlfu_c, "anchor", 100, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_get(dlfu_c, "anchor"), Some(100))
+  assert_eq(@row.evicting_get(dlfu_c, "anchor"), Some(100))
+  assert_eq(@row.evicting_get(dlfu_c, "anchor"), Some(100))
+  // Short one-hit scan burst: "anchor" (freq=4) survives while eff_freq > 1
+  for i in 0..<4 {
+    let k = "burst_\{i}"
+    assert_eq(@row.evicting_put(dlfu_c, k, i, 8L), @lru.Inserted)
+    assert_eq(@row.evicting_peek(dlfu_c, "anchor"), Some(100))
+  }
+  // Sustained stream of new keys without touching "anchor": frequency decays
+  // exponentially and "anchor" is eventually evicted (never immortal)
+  for i in 0..<12 {
+    let k = "stream_\{i}"
+    assert_eq(@row.evicting_put(dlfu_c, k, i, 8L), @lru.Inserted)
+  }
+  assert_eq(@row.evicting_peek(dlfu_c, "anchor"), None)
+
+  // TtlEvictor: ambient clock soundness — 10 reads with ttl=5 NEVER expire
+  //    the entry or mutate caller's LogicalClock
+  let ttl_c = @row.evicting_new(@row.TtlEvictor::new(5UL), 4, 64L)
+  let sibling_ttl : @lru.Lru[String, @lru.TtlEntry[Int32]] = @lru.Lru::new(4)
+  assert_eq(@lru.ttl_put(sibling_ttl, "sib", 7, 5UL, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_put(ttl_c, "ephemeral", "v1", 8L), @lru.Inserted)
+  for _ in 0..<10 {
+    assert_eq(@row.evicting_get(ttl_c, "ephemeral"), Some("v1"))
+  }
+  assert_eq(clock.now(), 10UL)
+  assert_eq(@lru.ttl_get(sibling_ttl, "sib"), Some(7))
+  // Only advancing the caller's clock expires the entry
+  let _ = clock.advance(5UL)
+  assert_eq(@row.evicting_peek(ttl_c, "ephemeral"), None)
+  // Replacing an expired key returns Inserted (not Replaced("v1")) and does not inflate evictions
+  assert_eq(@row.evicting_put(ttl_c, "ephemeral", "v2", 8L), @lru.Inserted)
+  assert_eq(@row.evicting_stats(ttl_c).evictions, 0UL)
+  assert_eq(@row.evicting_get(ttl_c, "ephemeral"), Some("v2"))
+  let _ = clock.advance(5UL)
+  assert_eq(@row.evicting_purge_expired(ttl_c), 1)
+  assert_eq(@row.evicting_stats(ttl_c).entries, 0)
+  assert_eq(@row.evicting_stats(ttl_c).evictions, 0UL)
+
+  // Reclaiming an expired slot on capacity pressure does NOT increment evictions,
+  // whereas evicting a live slot DOES increment evictions
+  assert_eq(@row.evicting_put(ttl_c, "stale", "s", 8L), @lru.Inserted)
+  let _ = clock.advance(3UL)
+  assert_eq(@row.evicting_put(ttl_c, "fresh1", "f1", 8L), @lru.Inserted)
+  assert_eq(@row.evicting_put(ttl_c, "fresh2", "f2", 8L), @lru.Inserted)
+  assert_eq(@row.evicting_put(ttl_c, "fresh3", "f3", 8L), @lru.Inserted)
+  let _ = clock.advance(
+    2UL,
+  ) // "stale" expired (elapsed=5), fresh1..3 alive (elapsed=2)
+  assert_eq(@row.evicting_put(ttl_c, "fresh4", "f4", 8L), @lru.Inserted)
+  assert_eq(@row.evicting_peek(ttl_c, "stale"), None)
+  assert_eq(@row.evicting_peek(ttl_c, "fresh4"), Some("f4"))
+  assert_eq(@row.evicting_stats(ttl_c).evictions, 0UL)
+  // One more insert while all 4 entries are live must evict 1 live entry
+  assert_eq(@row.evicting_put(ttl_c, "fresh5", "f5", 8L), @lru.Inserted)
+  assert_eq(@row.evicting_stats(ttl_c).evictions, 1UL)
+
+  // Saturating UInt64 TTL at UInt64::max_value never wraps and expires early
+  let u64_max : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
+  let max_ttl_c = @row.evicting_new(@row.TtlEvictor::new(u64_max), 2, 64L)
+  assert_eq(@row.evicting_put(max_ttl_c, "forever", 42, 8L), @lru.Inserted)
+  assert_eq(@row.evicting_get(max_ttl_c, "forever"), Some(42))
+  let _ = clock.advance(1_000_000UL)
+  assert_eq(@row.evicting_get(max_ttl_c, "forever"), Some(42))
+
+  // Custom downstream Evictor (WeightFirstEvictor) + evicting_compact
+  let wf_c = @row.evicting_new(WeightFirstEvictor::{ }, 4, 100L)
+  assert_eq(@row.evicting_put(wf_c, "tiny", 1, 4L), @lru.Inserted)
+  assert_eq(@row.evicting_put(wf_c, "heavy", 2, 60L), @lru.Inserted)
+  assert_eq(@row.evicting_put(wf_c, "medium", 3, 50L), @lru.Inserted)
+  // 4 + 60 + 50 > 100 -> "heavy" (60L) evicted ahead of older "tiny" (4L)
+  assert_eq(@row.evicting_peek(wf_c, "heavy"), None)
+  assert_eq(@row.evicting_peek(wf_c, "tiny"), Some(1))
+  assert_eq(@row.evicting_peek(wf_c, "medium"), Some(3))
+  assert_true(@row.evicting_remove(wf_c, "tiny"))
+  assert_true(@row.evicting_capacity_slots(wf_c) >= 2)
+  @row.evicting_compact(wf_c)
+  assert_eq(@row.evicting_capacity_slots(wf_c), 1)
+  assert_eq(@row.evicting_peek(wf_c, "medium"), Some(3))
+  assert_eq(@row.evicting_stats(wf_c).entries, 1)
+}
+
+///|
+test "lru/row: FromStruct + All[R, CacheKey] composite multi-field keys & boundary collision safety" {
+  let cache : @lru.Lru[@lru.CompositeKey, String] = @lru.Lru::new(
+    16,
+    max_bytes=1024L,
+  )
+
+  // Anonymous `#(...)` NamedTuple composite keys with zero key-struct boilerplate
+  assert_eq(
+    @row.put_by_row(
+      cache,
+      #(tenant = "acme", region = "us-east", page = 1),
+      "page-1-us",
+      16L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.put_by_row(
+      cache,
+      #(tenant = "acme", region = "eu-west", page = 1),
+      "page-1-eu",
+      16L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.get_by_row(cache, #(tenant = "acme", region = "us-east", page = 1)),
+    Some("page-1-us"),
+  )
+  assert_eq(
+    @row.peek_by_row(cache, #(tenant = "acme", region = "eu-west", page = 1)),
+    Some("page-1-eu"),
+  )
+
+  // Boundary collision safety: ("ab", "c") != ("a", "bc"), distinct labels never collide
+  assert_true(
+    @row.encode_row_key(#(a = "ab", b = "c")) !=
+      @row.encode_row_key(#(a = "a", b = "bc")),
+  )
+  assert_true(
+    @row.encode_row_key(#(a = 1, b = 2)) !=
+      @row.encode_row_key(#(x = 1, y = 2)),
+  )
+  assert_true(
+    @row.encode_row_key(#(tag = (None : String?))) !=
+      @row.encode_row_key(#(tag = (Some("") : String?))),
+  )
+  assert_true(
+    @row.encode_tuple_key(([1, 2], [3])) !=
+      @row.encode_tuple_key(([1], [2, 3])),
+  )
+
+  // CompositeKey fields are readable without allowing external forgery
+  let ck = @row.encode_row_key(#(a = "ab", b = "c"))
+  assert_true(ck.payload.length() > 0)
+  assert_true(ck.fingerprint != 0UL)
+
+  // Plain `pub(all) struct QueryKey` (no Eq/Hash impl) used directly as cache key
+  let q1 : QueryKey = {
+    tenant: "graft",
+    region: "ap-east",
+    page: 7,
+    tag: Some("v2"),
+  }
+  let q2 : QueryKey = {
+    tenant: "graft",
+    region: "ap-east",
+    page: 7,
+    tag: None,
+  }
+  assert_eq(@row.put_by_struct(cache, q1, "resp-v2", 24L), @lru.Inserted)
+  assert_eq(@row.get_by_struct(cache, q1), Some("resp-v2"))
+  assert_eq(@row.peek_by_struct(cache, q2), None)
+
+  let mut row_calls = 0
+  let v_row = @row.get_or_compute_by_row(
+    cache,
+    #(tenant = "beta", page = 9),
+    fn(k) {
+      row_calls += 1
+      ("\{k.tenant}:\{k.page}", 12L)
+    },
+  )
+  assert_eq(v_row, "beta:9")
+  let v_row2 = @row.get_or_compute_by_row(
+    cache,
+    #(tenant = "beta", page = 9),
+    fn(_) {
+      row_calls += 1
+      ("stale", 12L)
+    },
+  )
+  assert_eq(v_row2, "beta:9")
+  assert_eq(row_calls, 1)
+
+  let mut struct_calls = 0
+  let v_st = @row.get_or_compute_by_struct(
+    cache,
+    q2,
+    fn(k) {
+      struct_calls += 1
+      ("\{k.tenant}/\{k.region}/\{k.page}", 20L)
+    },
+  )
+  assert_eq(v_st, "graft/ap-east/7")
+  assert_eq(@row.get_by_struct(cache, q2), Some("graft/ap-east/7"))
+  assert_eq(struct_calls, 1)
+
+  assert_true(
+    @row.remove_by_row(cache, #(tenant = "acme", region = "us-east", page = 1)),
+  )
+  assert_true(@row.remove_by_struct(cache, q1))
+  assert_eq(@row.peek_by_struct(cache, q1), None)
+}
+
+///|
+test "lru/row: variadic Fn[Args, Out] memoization (0..3 args, raise?, weighted, and FromStruct measured)" {
+  // 0-arg memoization
+  let c0 : @lru.Lru[@lru.CompositeKey, Int32] = @lru.Lru::new(4)
+  let mut calls0 = 0
+  let f0 = @row.memoize_fn[(), Int32](
+    c0,
+    fn() {
+      calls0 += 1
+      42
+    },
+  )
+  assert_eq(f0(), 42)
+  assert_eq(f0(), 42)
+  assert_eq(calls0, 1)
+
+  // 2-arg memoization returning a native 2-argument MoonBit function
+  let c2 : @lru.Lru[@lru.CompositeKey, String] = @lru.Lru::new(8)
+  let mut calls2 = 0
+  let fmt_pair = @row.memoize_fn[(String, Int32), String](
+    c2,
+    fn(name : String, id : Int32) -> String {
+      calls2 += 1
+      "\{name}#\{id}"
+    },
+  )
+  assert_eq(fmt_pair("ada", 1), "ada#1")
+  assert_eq(fmt_pair("ada", 1), "ada#1")
+  assert_eq(fmt_pair("grace", 2), "grace#2")
+  assert_eq(calls2, 2)
+  assert_eq(c2.hits(), 1UL)
+  assert_eq(c2.misses(), 2UL)
+
+  // 3-arg memoization + one-shot memoize_call
+  let c3 : @lru.Lru[@lru.CompositeKey, Int64] = @lru.Lru::new(8)
+  let mut calls3 = 0
+  let score3 = fn(tag : String, mult : Int32, bonus : Bool) -> Int64 {
+    calls3 += 1
+    let base = (tag.length() * mult).to_int64()
+    if bonus { base + 100L } else { base }
+  }
+  let m3 = @row.memoize_fn[(String, Int32, Bool), Int64](c3, score3)
+  assert_eq(m3("abc", 4, true), 112L)
+  assert_eq(m3("abc", 4, true), 112L)
+  assert_eq(m3("abc", 4, false), 12L)
+  assert_eq(calls3, 2)
+  // memoize_call hits the exact same CompositeKey cache entry
+  assert_eq(@row.memoize_call(c3, score3, ("abc", 4, true)), 112L)
+  assert_eq(calls3, 2)
+
+  // Error-polymorphic raising memoize_fn: errors propagate and are never cached
+  let ce : @lru.Lru[@lru.CompositeKey, Int32] = @lru.Lru::new(4)
+  let mut err_calls = 0
+  let parse_positive = @row.memoize_fn[(String, Int32), Int32](
+    ce,
+    fn(label : String, x : Int32) -> Int32 raise MemoErr {
+      err_calls += 1
+      if x <= 0 {
+        raise InvalidInput(label)
+      }
+      x * 2
+    },
+  )
+  let mut caught = false
+  let _ = parse_positive("bad", -1) catch {
+    InvalidInput(lbl) => {
+      assert_eq(lbl, "bad")
+      caught = true
+      0
+    }
+  }
+  assert_true(caught)
+  assert_eq(ce.length(), 0)
+  assert_eq(parse_positive("good", 21), 42)
+  assert_eq(parse_positive("good", 21), 42)
+  assert_eq(err_calls, 2)
+
+  // Weighted variadic memoization
+  let cw : @lru.Lru[@lru.CompositeKey, Bytes] = @lru.Lru::new(4, max_bytes=16L)
+  let mk_buf = @row.memoize_fn_weighted[(Int32,), Bytes](
+    cw,
+    fn(b) { b.length().to_int64() },
+    fn(n : Int32) -> Bytes { Bytes::make(n, b'\x7F') },
+  )
+  assert_eq(mk_buf(6).length(), 6)
+  assert_eq(cw.bytes(), 6L)
+
+  // Trifecta: Fn[Args, Out] + All[Args, CacheKey] + All[FromStruct[Out], Measurable]
+  let cm : @lru.Lru[@lru.CompositeKey, PageResult] = @lru.Lru::new(
+    4,
+    max_bytes=128L,
+  )
+  let mut page_calls = 0
+  let render_page = @row.memoize_fn_measured[(String, Int32), PageResult](
+    cm,
+    4L,
+    fn(slug : String, ver : Int32) -> PageResult {
+      page_calls += 1
+      { title: slug, body: b"\x01\x02\x03\x04", status: ver, }
+    },
+  )
+  let p1 = render_page("home", 200)
+  let p2 = render_page("home", 200)
+  assert_eq(p1, p2)
+  assert_eq(page_calls, 1)
+  // overhead(4) + title("home"=8) + body(4) + status(4) = 20 bytes
+  assert_eq(cm.bytes(), 20L)
+}

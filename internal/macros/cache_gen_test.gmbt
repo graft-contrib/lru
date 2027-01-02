@@ -1,0 +1,206 @@
+///|
+fn make_fields(names : Array[String]) -> Array[@elab.FieldView] {
+  names.map(
+    fn(n) {
+      {
+        name: n,
+        ty: @elab.Ty::Prim(Int),
+        mutable: false,
+        vis: @elab.Visibility::Default,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      }
+    },
+  )
+}
+
+///|
+fn standard_arena_fields(include_hand : Bool) -> Array[@elab.FieldView] {
+  let names = [
+    "index",
+    "slots",
+    "head",
+    "tail",
+    "free_head",
+    "active_len",
+    "max_entries",
+    "max_bytes",
+    "cur_bytes",
+    "generation",
+    "hits",
+    "misses",
+    "evictions",
+    "evicted_bytes",
+  ]
+  if include_hand {
+    names.push("hand")
+  }
+  make_fields(names)
+}
+
+///|
+fn make_struct_site(
+  name : String,
+  type_params : Array[String],
+  fields : Array[@elab.FieldView],
+  raw_args : String,
+) -> @elab.DeclSite {
+  @elab.DeclSite::Attr(
+    macro_alias="lru_gen",
+    name="arena_cache",
+    target=@elab.DeclView::Struct(
+      {
+        name,
+        pkg: "graft-contrib/lru",
+        vis: @elab.Visibility::Pub,
+        type_params,
+        fields,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::from_raw(raw_args, kind=@elab.SyntaxKind::AttrArgs),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+test "arena_cache macro generates Lru and Sieve engines with preserved docs" {
+  let ctx = @elab.DeclCtx::mock()
+  let lru_out = @macros.expand_arena_cache(
+    ctx,
+    make_struct_site(
+      "Lru",
+      ["K", "V"],
+      standard_arena_fields(false),
+      "policy=\"lru\", entry=\"Entry\", slot=\"Slot\"",
+    ),
+  )
+  let lru_code = match lru_out {
+    Items(items~, ..) => items.render_debug()
+    Replace(q) => q.render_debug()
+  }
+  assert_true(lru_code.contains("pub fn[K : Eq + Hash, V] Lru::new"))
+  assert_true(lru_code.contains("fn[K, V] Lru::move_to_front"))
+  assert_true(lru_code.contains("pub fn[K, V] Lru::stats"))
+  assert_true(!lru_code.contains("self.hand"))
+
+  let sieve_out = @macros.expand_arena_cache(
+    ctx,
+    make_struct_site(
+      "Sieve",
+      ["K", "V"],
+      standard_arena_fields(true),
+      "policy=\"sieve\", entry=\"SieveEntry\", slot=\"SieveSlot\"",
+    ),
+  )
+  let sieve_code = match sieve_out {
+    Items(items~, ..) => items.render_debug()
+    Replace(q) => q.render_debug()
+  }
+  assert_true(sieve_code.contains("pub fn[K : Eq + Hash, V] Sieve::new"))
+  assert_true(sieve_code.contains("Sieve::evict_victim_skip"))
+  assert_true(sieve_code.contains("self.hand"))
+  assert_true(!sieve_code.contains("move_to_front"))
+}
+
+///|
+test "arena_cache macro rejects invalid policy, arity, kind, unknown options, and missing fields" {
+  let ctx = @elab.DeclCtx::mock()
+  let enum_site = @elab.DeclSite::Attr(
+    macro_alias="lru_gen",
+    name="arena_cache",
+    target=@elab.DeclView::Enum(
+      {
+        name: "NotStruct",
+        pkg: "graft-contrib/lru",
+        vis: @elab.Visibility::Pub,
+        is_error: false,
+        type_params: [],
+        variants: [],
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::from_raw(
+      "policy=\"lru\"",
+      kind=@elab.SyntaxKind::AttrArgs,
+    ),
+    span=@elab.Span::empty(),
+  )
+  let alias_site = @elab.DeclSite::Attr(
+    macro_alias="lru_gen",
+    name="arena_cache",
+    target=@elab.DeclView::TypeAlias(
+      {
+        name: "AliasCache",
+        pkg: "graft-contrib/lru",
+        vis: @elab.Visibility::Pub,
+        type_params: [],
+        rhs: @elab.Ty::Prim(Int),
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::from_raw(
+      "policy=\"lru\"",
+      kind=@elab.SyntaxKind::AttrArgs,
+    ),
+    span=@elab.Span::empty(),
+  )
+  let rejections : Array[#(site : @elab.DeclSite, needle : String)] = [
+    #(
+      site = make_struct_site(
+        "Lru",
+        ["K", "V"],
+        standard_arena_fields(false),
+        "policy=\"clock\"",
+      ),
+      needle = "unsupported policy",
+    ),
+    #(
+      site = make_struct_site(
+        "Lru",
+        ["K", "V"],
+        standard_arena_fields(false),
+        "policy=\"lru\", bogus=\"yes\"",
+      ),
+      needle = "unknown option 'bogus'",
+    ),
+    #(
+      site = make_struct_site(
+        "Lru",
+        ["K"],
+        standard_arena_fields(false),
+        "policy=\"lru\"",
+      ),
+      needle = "2 type parameters",
+    ),
+    #(site = enum_site, needle = "cannot be attached to enum"),
+    #(site = alias_site, needle = "cannot be attached to non-struct"),
+    #(
+      site = make_struct_site(
+        "Sieve",
+        ["K", "V"],
+        standard_arena_fields(false),
+        "policy=\"sieve\"",
+      ),
+      needle = "hand",
+    ),
+  ]
+  for entry in rejections {
+    let mut got_msg = ""
+    try {
+      let _ = @macros.expand_arena_cache(ctx, entry.site)
+      fail("expected rejection for '\{entry.needle}'")
+    } catch {
+      @elab.ElabFail::Failed(d) => got_msg = d.message
+      err => raise err
+    }
+    assert_true(got_msg.contains(entry.needle))
+  }
+}

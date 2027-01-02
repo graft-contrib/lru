@@ -1,0 +1,412 @@
+///|
+/// Associated-type `Weigher` contract, zero-macro structural byte sizing via
+/// `FromStruct[T]` + `All[..., @lru.Measurable]`, error-polymorphic (`raise?`)
+/// weighted memoization, `using`/`given` ambient cache scopes, and Rank-1 HKT
+/// `CacheTransform` over `Lru`, `Sieve`, and `PutOutcome`.
+
+///|
+/// Associated-type contract binding a cache's key type (`Self::Key`), value
+/// type (`Self::Value`), and deterministic `Int64` byte-weight computation at
+/// the type level.
+pub(open) trait Weigher {
+  type Key
+  type Value
+  fn weight(self : Self, key : Self::Key, value : Self::Value) -> Int64
+}
+
+///|
+pub impl[K, V] Weigher for @lru.FixedWeigher[K, V] {
+  type Key = K
+  type Value = V
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+pub impl[K] Weigher for @lru.BytesWeigher[K] {
+  type Key = K
+  type Value = Bytes
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+pub impl[K] Weigher for @lru.StringWeigher[K] {
+  type Key = K
+  type Value = String
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+pub impl Weigher for @lru.KeyedStringWeigher {
+  type Key = String
+  type Value = String
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+pub impl Weigher for @lru.KeyedBytesWeigher {
+  type Key = String
+  type Value = Bytes
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+pub impl[K, V : @lru.Measurable] Weigher for @lru.MeasurableWeigher[K, V] {
+  type Key = K
+  type Value = V
+  fn weight(self, key, value) {
+    self.weight(key, value)
+  }
+}
+
+///|
+/// Statically unrolled byte-weight sum across all fields of a `NamedTuple` row
+/// `R` (discharged via POPL 2026 `All[R, @lru.Measurable]`).
+#graft.monomorph
+pub fn[R : NamedTuple] measure_row(
+  row : R,
+) -> Int64 where All[R, @lru.Measurable] {
+  #inline match R {
+    #() => 0L
+    #(K : V, ..Rest) => {
+      let (v, rest) = split_head(row)
+      @lru.Measurable::byte_weight(v) + measure_row[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Statically unrolled byte-weight sum across all elements of a positional
+/// `Tuple` `T` (discharged via `All[T, @lru.Measurable]`).
+#graft.monomorph
+pub fn[T : Tuple] measure_tuple(
+  tup : T,
+) -> Int64 where All[T, @lru.Measurable] {
+  #inline match T {
+    () => 0L
+    (H, ..Tail) => {
+      let (h, tail) = split_head(tup)
+      @lru.Measurable::byte_weight(h) + measure_tuple[Tail](tail)
+    }
+  }
+}
+
+///|
+/// Zero-macro, orphan-free structural byte-weight computation for any
+/// accessible `pub(all) struct` `T` whose fields satisfy `@lru.Measurable`.
+#graft.monomorph
+pub fn[T] measure_struct(
+  value : T,
+) -> Int64 where All[FromStruct[T], @lru.Measurable] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => measure_row[R](from_struct[T](value))
+    P : Tuple => measure_tuple[P](from_struct[T](value))
+    _ =>
+      @graft.compile_error!(
+        "measure_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Inserts `key -> value` into `cache`, computing its byte weight statically
+/// via `measure_struct[V](value) + overhead`.
+#graft.monomorph
+pub fn[K : Eq + Hash, V] put_struct(
+  cache : @lru.Lru[K, V],
+  key : K,
+  value : V,
+  overhead : Int64,
+) -> @lru.PutOutcome[V] where All[FromStruct[V], @lru.Measurable] {
+  let bytes = overhead + measure_struct[V](value)
+  cache.put(key, value, bytes~)
+}
+
+///|
+/// Error-polymorphic (`raise?`) structural memoization for any accessible
+/// `pub(all) struct` value type `V`.
+#graft.monomorph
+pub fn[K : Eq + Hash, V] get_or_compute_struct(
+  cache : @lru.Lru[K, V],
+  key : K,
+  overhead : Int64,
+  compute : (K) -> V raise?,
+) -> V raise? where All[FromStruct[V], @lru.Measurable] {
+  match cache.get(key) {
+    Some(v) => v
+    None => {
+      let v : V = compute(key)
+      let bytes = overhead + measure_struct[V](v)
+      let _ = cache.put(key, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// Weighted insert into `@lru.Lru` parameterized by an associated-type `Weigher`.
+#graft.monomorph
+pub fn[W : Weigher] put_weighted(
+  cache : @lru.Lru[W::Key, W::Value],
+  key : W::Key,
+  value : W::Value,
+  weigher : W,
+) -> @lru.PutOutcome[W::Value] where W::Key : Eq + Hash {
+  let bytes = weigher.weight(key, value)
+  cache.put(key, value, bytes~)
+}
+
+///|
+/// Weighted memoization over `@lru.Lru` with `raise?` error polymorphism.
+/// On miss, computes `compute(key)`, weighs `(key, value)` via `weigher`,
+/// caches the entry if it fits, and returns the value.
+#graft.monomorph
+pub fn[W : Weigher] get_or_compute(
+  cache : @lru.Lru[W::Key, W::Value],
+  key : W::Key,
+  weigher : W,
+  compute : (W::Key) -> W::Value raise?,
+) -> W::Value raise? where W::Key : Eq + Hash {
+  match cache.get(key) {
+    Some(v) => v
+    None => {
+      let v = compute(key)
+      let bytes = weigher.weight(key, v)
+      let _ = cache.put(key, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// Fallible weighted memoization over `@lru.Lru` with `raise?` error
+/// polymorphism. Returns `None` without inserting when `compute(key)` returns
+/// `None`.
+#graft.monomorph
+pub fn[W : Weigher] try_get_or_compute(
+  cache : @lru.Lru[W::Key, W::Value],
+  key : W::Key,
+  weigher : W,
+  compute : (W::Key) -> W::Value? raise?,
+) -> W::Value? raise? where W::Key : Eq + Hash {
+  match cache.get(key) {
+    Some(v) => Some(v)
+    None =>
+      match compute(key) {
+        Some(v) => {
+          let bytes = weigher.weight(key, v)
+          let _ = cache.put(key, v, bytes~)
+          Some(v)
+        }
+        None => None
+      }
+  }
+}
+
+///|
+/// Weighted memoization over `@lru.Sieve` with `raise?` error polymorphism.
+#graft.monomorph
+pub fn[W : Weigher] sieve_get_or_compute(
+  cache : @lru.Sieve[W::Key, W::Value],
+  key : W::Key,
+  weigher : W,
+  compute : (W::Key) -> W::Value raise?,
+) -> W::Value raise? where W::Key : Eq + Hash {
+  match cache.get(key) {
+    Some(v) => v
+    None => {
+      let v = compute(key)
+      let bytes = weigher.weight(key, v)
+      let _ = cache.put(key, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// Creates an `@lru.WeightedCache` bound to any associated-type `Weigher` `W`,
+/// statically checking that `cache`'s key/value types match `W::Key`/`W::Value`.
+#graft.monomorph
+pub fn[W : Weigher] weighted_cache(
+  cache : @lru.Lru[W::Key, W::Value],
+  weigher : W,
+) -> @lru.WeightedCache[W::Key, W::Value] {
+  @lru.WeightedCache::new(cache, fn(_k, _v) { weigher.weight(_k, _v) })
+}
+
+///|
+/// Creates an `@lru.WeightedCache` with structural `FromStruct[V]` +
+/// `All[..., @lru.Measurable]` byte weighing for any accessible `pub(all) struct`.
+#graft.monomorph
+pub fn[K, V] struct_weighted_cache(
+  cache : @lru.Lru[K, V],
+  overhead : Int64,
+) -> @lru.WeightedCache[K, V] where All[FromStruct[V], @lru.Measurable] {
+  @lru.WeightedCache::new(
+    cache,
+    fn(_k : K, v : V) { overhead + measure_struct[V](v) },
+  )
+}
+
+///|
+/// Ambient `using`/`given` weighted memoization with `raise?` error
+/// polymorphism: reads `ctx : @lru.WeightedCache[K, V]` from the enclosing
+/// block's `given` binding without threading handles manually.
+pub fn[K : Eq + Hash, V] memoize(key : K, compute : (K) -> V raise?) using (
+  ctx : @lru.WeightedCache[K, V],
+) -> V raise? {
+  ctx.get_or_compute(key, compute)
+}
+
+///|
+/// Ambient `using`/`given` fallible weighted memoization with `raise?` error
+/// polymorphism.
+pub fn[K : Eq + Hash, V] try_memoize(
+  key : K,
+  compute : (K) -> V? raise?,
+) using (ctx : @lru.WeightedCache[K, V]) -> V? raise? {
+  ctx.try_get_or_compute(key, compute)
+}
+
+///|
+/// Ambient `using`/`given` weighted put.
+pub fn[K : Eq + Hash, V] memo_put(key : K, value : V) using (
+  ctx : @lru.WeightedCache[K, V],
+) -> @lru.PutOutcome[V] {
+  ctx.put(key, value)
+}
+
+///|
+/// Ambient `using (cache : @lru.Lru[K, V])` lookup.
+pub fn[K : Eq + Hash, V] cached_get(key : K) using (
+  cache : @lru.Lru[K, V],
+) -> V? {
+  cache.get(key)
+}
+
+///|
+/// Ambient `using (cache : @lru.Lru[K, V])` non-mutating peek.
+pub fn[K : Eq + Hash, V] cached_peek(key : K) using (
+  cache : @lru.Lru[K, V],
+) -> V? {
+  cache.peek(key)
+}
+
+///|
+/// Ambient `using (cache : @lru.Lru[K, V])` key invalidation.
+pub fn[K : Eq + Hash, V] cached_invalidate(key : K) using (
+  cache : @lru.Lru[K, V],
+) -> Bool {
+  cache.remove(key)
+}
+
+///|
+/// Ambient `using (cache : @lru.Lru[K, V])` stats snapshot.
+pub fn[K, V] cached_stats() using (cache : @lru.Lru[K, V]) -> @lru.Stats {
+  cache.stats()
+}
+
+///|
+/// Rank-1 Higher-Kinded transformation over cache value containers (`Lru`,
+/// `Sieve`, `PutOutcome`), mapping values while preserving exact eviction
+/// order, capacities, and byte budgets.
+pub(open) trait CacheTransform where Self[_] {
+  fn[A, B] map_values(fa : Self[A], f : (A) -> B) -> Self[B]
+}
+
+///|
+pub fn[A, B] map_outcome_values(
+  fa : @lru.PutOutcome[A],
+  f : (A) -> B,
+) -> @lru.PutOutcome[B] {
+  match fa {
+    Inserted => .Inserted
+    Replaced(v) => .Replaced(f(v))
+    Rejected => .Rejected
+  }
+}
+
+///|
+pub fn[K : Eq + Hash, A, B] map_lru_values(
+  fa : @lru.Lru[K, A],
+  f : (A) -> B,
+) -> @lru.Lru[K, B] {
+  let out : @lru.Lru[K, B] = @lru.Lru::new(
+    fa.max_entries(),
+    max_bytes=fa.max_bytes(),
+  )
+  for pair in fa.iter_lru() {
+    let (k, v) = pair
+    let bytes = fa.entry_bytes(k).unwrap_or(0L)
+    let _ = out.put(k, f(v), bytes~)
+  }
+  out
+}
+
+///|
+pub fn[K : Eq + Hash, A, B] map_sieve_values(
+  fa : @lru.Sieve[K, A],
+  f : (A) -> B,
+) -> @lru.Sieve[K, B] {
+  let out : @lru.Sieve[K, B] = @lru.Sieve::new(
+    fa.max_entries(),
+    max_bytes=fa.max_bytes(),
+  )
+  for pair in fa.iter_lru() {
+    let (k, v) = pair
+    let bytes = fa.entry_bytes(k).unwrap_or(0L)
+    let _ = out.put(k, f(v), bytes~)
+    if fa.peek_visited(k) is Some(true) {
+      let _ = out.get(k)
+    }
+  }
+  out.reset_stats()
+  out
+}
+
+///|
+pub impl CacheTransform for @lru.PutOutcome[_] {
+  fn map_values(fa, f) {
+    map_outcome_values(fa, f)
+  }
+}
+
+///|
+pub impl[K : Eq + Hash] CacheTransform for @lru.Lru[K, _] {
+  fn map_values(fa, f) {
+    map_lru_values(fa, f)
+  }
+}
+
+///|
+pub impl[K : Eq + Hash] CacheTransform for @lru.Sieve[K, _] {
+  fn map_values(fa, f) {
+    map_sieve_values(fa, f)
+  }
+}
+
+///|
+/// Rank-1 HKT value transform over any `CacheTransform`
+/// container (`Lru[K, _]`, `Sieve[K, _]`, `PutOutcome[_]`, or any downstream
+/// `CacheTransform` type constructor).
+#graft.monomorph
+pub fn[F[_] : CacheTransform, A, B] transform_cached(
+  fa : F[A],
+  f : (A) -> B,
+) -> F[B] {
+  #inline match F[A] {
+    @lru.PutOutcome[_] => map_outcome_values(fa, f)
+    @lru.Lru[_, _] => map_lru_values(fa, f)
+    @lru.Sieve[_, _] => map_sieve_values(fa, f)
+    _ => F::map_values(fa, f)
+  }
+}

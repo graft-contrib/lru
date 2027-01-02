@@ -1,0 +1,1297 @@
+///|
+/// Compile-time `graft/vm` macro generator for bounded arena caches
+/// (`Lru[K, V]` and `Sieve[K, V]`).
+///
+/// Inspects the attached `StructView`, validates required arena fields, and
+/// emits nominal MoonBit methods with preserved `///` docstrings and zero
+/// runtime overhead.
+
+///|
+fn parse_attr_kv(args : @elab.Syntax) -> Map[String, (
+  String,
+  @elab.Span,
+)] raise @elab.ElabFail {
+  let out : Map[String, (String, @elab.Span)] = Map([])
+  for arg in @schema.parse_attr_args(args) {
+    match arg {
+      Pos(raw~, span~) => {
+        let k = raw.trim().to_owned()
+        if !k.is_empty() {
+          out[k] = ("true", span)
+        }
+      }
+      Kv(key~, val~, val_span~, ..) => {
+        let trimmed = val.trim().to_owned()
+        out[key] = (
+          @elab.unescape_string_lit(trimmed).unwrap_or(trimmed),
+          val_span,
+        )
+      }
+    }
+  }
+  out
+}
+
+///|
+fn has_field(fields : Array[@elab.FieldView], name : String) -> Bool {
+  for f in fields {
+    if f.name == name {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn[T] fail_diag(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note~ : String = "",
+  suggestion? : (String, String),
+) -> T raise @elab.ElabFail {
+  let mut d = @elab.Diag::error(msg, span~)
+  if !note.is_empty() {
+    d = d.with_note(note)
+  }
+  if suggestion is Some((smsg, repl)) {
+    d = d.with_suggestion(
+      {
+        message: smsg,
+        replacement: repl,
+        span,
+        applicability: @elab.SuggestionApplicability::MaybeIncorrect,
+      },
+    )
+  }
+  raise @elab.ElabFail::Failed(d)
+}
+
+///|
+fn doc_item(docs : Array[String], item : @elab.Quote) -> @elab.Quote {
+  if docs.is_empty() {
+    item
+  } else {
+    @elab.Quote::join([@elab.Quote::doc(docs.join("\n")), item], "")
+  }
+}
+
+///|
+fn quote_simple_getter(
+  ty_id : @elab.Ident,
+  k_id : @elab.Ident,
+  v_id : @elab.Ident,
+  method_name : String,
+  ret_ty : String,
+  field_name : String,
+) -> @elab.Quote {
+  let m_id = @elab.Ident::raw(method_name)
+  let r_id = @elab.Ident::raw(ret_ty)
+  let f_id = @elab.Ident::raw(field_name)
+  @graft.quote! {
+    pub fn[$k_id, $v_id] $ty_id::$m_id(self : $ty_id[$k_id, $v_id]) -> $r_id {
+      self.$f_id
+    }
+  }
+}
+
+///|
+/// Generates the complete bounded arena cache engine (`new`, intrusive linked
+/// list, free-list slot allocator, overflow-safe `Int64` byte accounting,
+/// `put`/`set`/`set_evicting`, `get_or_insert`/`try_get_or_insert`,
+/// `resize`/`resize_evicting`, `retain`, `compact`, generation-guarded
+/// `iter_mru`/`iter_lru`/`iter`/`iter2`, `any`, `clear`, `reset_stats`,
+/// `stats`, and occupancy/counter accessors) for a nominal 2-parameter cache
+/// struct (`Lru[K, V]` or `Sieve[K, V]`).
+///
+/// Usage:
+/// `#@lru_gen.arena_cache(policy="lru", entry="Entry", slot="Slot")`
+/// `#@lru_gen.arena_cache(policy="sieve", entry="SieveEntry", slot="SieveSlot")`
+#graft.decl_elab("arena_cache")
+pub fn expand_arena_cache(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    fail_diag("lru_gen::arena_cache must be used as an attribute macro")
+  }
+  let sv = match target {
+    Struct(sv) => sv
+    Enum(ev) =>
+      fail_diag(
+        "lru_gen::arena_cache cannot be attached to enum '\{ev.name}'",
+        span~,
+        note="arena_cache generates bounded arena methods for a 2-parameter cache struct",
+      )
+    other =>
+      fail_diag(
+        "lru_gen::arena_cache cannot be attached to non-struct '\{other.name()}'",
+        span~,
+        note="declare a record struct with arena index/slots/head/tail fields",
+      )
+  }
+  let ty = sv.name
+  let type_params = sv.type_params
+  let fields = sv.fields
+  guard type_params.length() == 2 else {
+    fail_diag(
+      "lru_gen::arena_cache on '\{ty}' requires exactly 2 type parameters [K, V] (got \{type_params.length()})",
+      span~,
+      suggestion=(
+        "declare key and value type parameters",
+        "struct \{ty}[K, V]",
+      ),
+    )
+  }
+  let k = type_params[0]
+  let v = type_params[1]
+  let kv = parse_attr_kv(args)
+  for opt_key, opt_val in kv {
+    if opt_key != "policy" && opt_key != "entry" && opt_key != "slot" {
+      fail_diag(
+        "lru_gen::arena_cache on '\{ty}' got unknown option '\{opt_key}'",
+        span=opt_val.1,
+        note="supported options: policy, entry, slot",
+      )
+    }
+  }
+  let policy = match kv.get("policy") {
+    Some((val, _)) => val
+    None => "lru"
+  }
+  guard policy == "lru" || policy == "sieve" else {
+    fail_diag(
+      "lru_gen::arena_cache on '\{ty}' got unsupported policy '\{policy}'",
+      span~,
+      note="supported eviction policies: \"lru\", \"sieve\"",
+      suggestion=("use a supported policy", "policy=\"lru\""),
+    )
+  }
+  let entry_ty = match kv.get("entry") {
+    Some((val, _)) => val
+    None => "Entry"
+  }
+  let slot_ty = match kv.get("slot") {
+    Some((val, _)) => val
+    None => "Slot"
+  }
+  let is_sieve = policy == "sieve"
+
+  let required_fields : Array[String] = [
+    "index",
+    "slots",
+    "head",
+    "tail",
+    "free_head",
+    "active_len",
+    "max_entries",
+    "max_bytes",
+    "cur_bytes",
+    "generation",
+    "hits",
+    "misses",
+    "evictions",
+    "evicted_bytes",
+  ]
+  if is_sieve {
+    required_fields.push("hand")
+  }
+  for rf in required_fields {
+    if !has_field(fields, rf) {
+      fail_diag(
+        "lru_gen::arena_cache on '\{ty}' is missing required arena field '\{rf}'",
+        span~,
+        note="policy \"\{policy}\" requires all standard arena fields on \{ty}[\{k}, \{v}]",
+      )
+    }
+  }
+
+  let policy_label = if is_sieve { "SIEVE" } else { "LRU" }
+  let ty_id = @elab.Ident::raw(ty)
+  let k_id = @elab.Ident::raw(k)
+  let v_id = @elab.Ident::raw(v)
+  let entry_id = @elab.Ident::raw(entry_ty)
+  let slot_id = @elab.Ident::raw(slot_ty)
+
+  let hand_init = if is_sieve {
+    @graft.quote! { hand: NONE, }
+  } else {
+    @elab.Quote::empty()
+  }
+  let unlink_hand = if is_sieve {
+    @graft.quote! {
+      if self.hand == idx {
+        self.hand = p
+      }
+    }
+  } else {
+    @elab.Quote::empty()
+  }
+  let update_existing = if is_sieve {
+    @graft.quote! {
+      e.visited = true
+      while bytes > self.max_bytes - self.cur_bytes && self.active_len > 1 {
+        match self.evict_victim_skip(idx) {
+          Some(pair) => if evicted is Some(buf) { buf.push(pair) }
+          None => break
+        }
+      }
+    }
+  } else {
+    @graft.quote! {
+      self.move_to_front(idx)
+      while bytes > self.max_bytes - self.cur_bytes && self.tail != idx {
+        match self.evict_victim() {
+          Some(pair) => if evicted is Some(buf) { buf.push(pair) }
+          None => break
+        }
+      }
+    }
+  }
+  let new_entry = if is_sieve {
+    @graft.quote! { { key, value, bytes, prev: NONE, next: NONE, visited: false, } }
+  } else {
+    @graft.quote! { { key, value, bytes, prev: NONE, next: NONE, } }
+  }
+  let compact_empty_hand = if is_sieve {
+    @graft.quote! { self.hand = NONE }
+  } else {
+    @elab.Quote::empty()
+  }
+  let compact_init_hand = if is_sieve {
+    @graft.quote! { let mut new_hand = NONE }
+  } else {
+    @elab.Quote::empty()
+  }
+  let compact_track_hand = if is_sieve {
+    @graft.quote! {
+      if cur == self.hand {
+        new_hand = new_idx
+      }
+    }
+  } else {
+    @elab.Quote::empty()
+  }
+  let compact_entry = if is_sieve {
+    @graft.quote! {
+      {
+        key: e.key,
+        value: e.value,
+        bytes: e.bytes,
+        prev: prev_new,
+        next: next_new,
+        visited: e.visited,
+      }
+    }
+  } else {
+    @graft.quote! {
+      {
+        key: e.key,
+        value: e.value,
+        bytes: e.bytes,
+        prev: prev_new,
+        next: next_new,
+      }
+    }
+  }
+  let compact_set_hand = if is_sieve {
+    @graft.quote! { self.hand = new_hand }
+  } else {
+    @elab.Quote::empty()
+  }
+  let clear_hand = if is_sieve {
+    @graft.quote! { self.hand = NONE }
+  } else {
+    @elab.Quote::empty()
+  }
+
+  let items : Array[@elab.Quote] = [
+    doc_item(
+      [
+        "Creates a bounded \{policy_label} cache. Negative `max_entries` or `max_bytes` are",
+        "clamped to `0`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::new(
+          max_entries : Int32,
+          max_bytes~ : Int64 = MAX_BYTES_UNBOUNDED,
+        ) -> $ty_id[$k_id, $v_id] {
+          let eff_entries = if max_entries < 0 { 0 } else { max_entries }
+          let eff_bytes = if max_bytes < 0L { 0L } else { max_bytes }
+          {
+            index: Map([]),
+            slots: [],
+            head: NONE,
+            tail: NONE,
+            $hand_init
+            free_head: NONE,
+            active_len: 0,
+            max_entries: eff_entries,
+            max_bytes: eff_bytes,
+            cur_bytes: 0L,
+            generation: 0UL,
+            hits: 0UL,
+            misses: 0UL,
+            evictions: 0UL,
+            evicted_bytes: 0UL,
+          }
+        }
+      },
+    ),
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::entry_at(
+        self : $ty_id[$k_id, $v_id],
+        idx : Int32,
+      ) -> $entry_id[$k_id, $v_id] {
+        match self.slots[idx] {
+          Occupied(e) => e
+          Vacant(_) =>
+            abort("lru internal invariant violated: expected Occupied slot")
+        }
+      }
+    },
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::sub_bytes(
+        self : $ty_id[$k_id, $v_id],
+        amount : Int64,
+      ) -> Unit {
+        if amount >= self.cur_bytes {
+          self.cur_bytes = 0L
+        } else {
+          self.cur_bytes -= amount
+        }
+      }
+    },
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::unlink(
+        self : $ty_id[$k_id, $v_id],
+        idx : Int32,
+      ) -> Unit {
+        let e = self.entry_at(idx)
+        let p = e.prev
+        let n = e.next
+        $unlink_hand
+        if p != NONE {
+          self.entry_at(p).next = n
+        } else {
+          self.head = n
+        }
+        if n != NONE {
+          self.entry_at(n).prev = p
+        } else {
+          self.tail = p
+        }
+        e.prev = NONE
+        e.next = NONE
+        self.generation += 1UL
+      }
+    },
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::link_front(
+        self : $ty_id[$k_id, $v_id],
+        idx : Int32,
+      ) -> Unit {
+        let e = self.entry_at(idx)
+        e.prev = NONE
+        e.next = self.head
+        if self.head != NONE {
+          self.entry_at(self.head).prev = idx
+        } else {
+          self.tail = idx
+        }
+        self.head = idx
+        self.generation += 1UL
+      }
+    },
+  ]
+
+  if !is_sieve {
+    items.push(
+      @graft.quote! {
+        fn[$k_id, $v_id] $ty_id::link_back(
+          self : $ty_id[$k_id, $v_id],
+          idx : Int32,
+        ) -> Unit {
+          let e = self.entry_at(idx)
+          e.prev = self.tail
+          e.next = NONE
+          if self.tail != NONE {
+            self.entry_at(self.tail).next = idx
+          } else {
+            self.head = idx
+          }
+          self.tail = idx
+          self.generation += 1UL
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        fn[$k_id, $v_id] $ty_id::move_to_front(
+          self : $ty_id[$k_id, $v_id],
+          idx : Int32,
+        ) -> Unit {
+          if idx == self.head {
+            return
+          }
+          self.unlink(idx)
+          self.link_front(idx)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        fn[$k_id, $v_id] $ty_id::move_to_back(
+          self : $ty_id[$k_id, $v_id],
+          idx : Int32,
+        ) -> Unit {
+          if idx == self.tail {
+            return
+          }
+          self.unlink(idx)
+          self.link_back(idx)
+        }
+      },
+    )
+  }
+
+  items.push(
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::alloc_slot(
+        self : $ty_id[$k_id, $v_id],
+        entry : $entry_id[$k_id, $v_id],
+      ) -> Int32 {
+        if self.free_head != NONE {
+          let idx = self.free_head
+          let next_free = match self.slots[idx] {
+            Vacant(nf) => nf
+            Occupied(_) =>
+              abort("lru internal invariant violated: expected Vacant slot")
+          }
+          self.free_head = next_free
+          self.slots[idx] = Occupied(entry)
+          idx
+        } else {
+          let idx = self.slots.length()
+          self.slots.push(Occupied(entry))
+          idx
+        }
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      fn[$k_id, $v_id] $ty_id::free_slot(
+        self : $ty_id[$k_id, $v_id],
+        idx : Int32,
+      ) -> Unit {
+        self.slots[idx] = Vacant(self.free_head)
+        self.free_head = idx
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      fn[$k_id : Eq + Hash, $v_id] $ty_id::remove_slot(
+        self : $ty_id[$k_id, $v_id],
+        idx : Int32,
+      ) -> ($k_id, $v_id, Int64) {
+        let e = self.entry_at(idx)
+        let key = e.key
+        let val = e.value
+        let bytes = e.bytes
+        self.unlink(idx)
+        let _ = self.index.remove(key)
+        self.free_slot(idx)
+        self.active_len -= 1
+        self.sub_bytes(bytes)
+        (key, val, bytes)
+      }
+    },
+  )
+
+  if is_sieve {
+    items.push(
+      @graft.quote! {
+        fn[$k_id : Eq + Hash, $v_id] $ty_id::evict_victim_skip(
+          self : $ty_id[$k_id, $v_id],
+          skip_idx : Int32,
+        ) -> ($k_id, $v_id)? {
+          if self.tail == NONE || (skip_idx != NONE && self.active_len <= 1) {
+            return None
+          }
+          let mut o = if self.hand != NONE { self.hand } else { self.tail }
+          while true {
+            if o == skip_idx {
+              let prev = self.entry_at(o).prev
+              o = if prev != NONE { prev } else { self.tail }
+              continue
+            }
+            let e = self.entry_at(o)
+            if e.visited {
+              e.visited = false
+              let prev = e.prev
+              o = if prev != NONE { prev } else { self.tail }
+            } else {
+              self.hand = e.prev
+              let (k, v, bytes) = self.remove_slot(o)
+              self.evictions += 1UL
+              self.evicted_bytes += bytes.reinterpret_as_uint64()
+              return Some((k, v))
+            }
+          }
+          None
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        fn[$k_id : Eq + Hash, $v_id] $ty_id::evict_victim(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          self.evict_victim_skip(NONE)
+        }
+      },
+    )
+  } else {
+    items.push(
+      @graft.quote! {
+        fn[$k_id : Eq + Hash, $v_id] $ty_id::evict_victim(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          if self.tail == NONE {
+            return None
+          }
+          let (k, v, bytes) = self.remove_slot(self.tail)
+          self.evictions += 1UL
+          self.evicted_bytes += bytes.reinterpret_as_uint64()
+          Some((k, v))
+        }
+      },
+    )
+  }
+
+  items.push(
+    doc_item(
+      ["Returns the value for `key` without changing cache order or counters."],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::peek(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+        ) -> $v_id? {
+          match self.index.get(key) {
+            Some(idx) => Some(self.entry_at(idx).value)
+            None => None
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns the tracked byte size for `key` without changing cache order or",
+        "counters.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::entry_bytes(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+        ) -> Int64? {
+          match self.index.get(key) {
+            Some(idx) => Some(self.entry_at(idx).bytes)
+            None => None
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns `true` if `key` is present without changing cache order or counters.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::contains(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+        ) -> Bool {
+          self.index.contains(key)
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns the most-recently-inserted/used `(key, value)` pair without mutating",
+        "order or counters.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::peek_mru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          if self.head == NONE {
+            None
+          } else {
+            let e = self.entry_at(self.head)
+            Some((e.key, e.value))
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns the oldest `(key, value)` pair without mutating order or counters.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::peek_lru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          if self.tail == NONE {
+            None
+          } else {
+            let e = self.entry_at(self.tail)
+            Some((e.key, e.value))
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Removes `key` and returns its value if present. Does not increment",
+        "`evictions`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::pop(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+        ) -> $v_id? {
+          match self.index.get(key) {
+            Some(idx) => {
+              let (_, v, _) = self.remove_slot(idx)
+              Some(v)
+            }
+            None => None
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      ["Removes `key` if present, returning `true` if an entry was removed."],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::remove(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+        ) -> Bool {
+          self.pop(key) is Some(_)
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Explicitly removes and returns the tail `(key, value)` pair.",
+        "Does not increment `evictions`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::pop_lru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          if self.tail == NONE {
+            None
+          } else {
+            let (k, v, _) = self.remove_slot(self.tail)
+            Some((k, v))
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Explicitly removes and returns the head `(key, value)` pair.",
+        "Does not increment `evictions`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::pop_mru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> ($k_id, $v_id)? {
+          if self.head == NONE {
+            None
+          } else {
+            let (k, v, _) = self.remove_slot(self.head)
+            Some((k, v))
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    @graft.quote! {
+      fn[$k_id : Eq + Hash, $v_id] $ty_id::put_internal(
+        self : $ty_id[$k_id, $v_id],
+        key : $k_id,
+        value : $v_id,
+        bytes : Int64,
+        collect_evicted : Bool,
+        on_evict : ($k_id, $v_id) -> Unit raise?,
+      ) -> PutOutcome[$v_id] raise? {
+        if self.max_entries <= 0 || bytes < 0L || bytes > self.max_bytes {
+          return Rejected
+        }
+        let evicted : Array[($k_id, $v_id)]? = if collect_evicted {
+          Some([])
+        } else {
+          None
+        }
+        let outcome : PutOutcome[$v_id] = match self.index.get(key) {
+          Some(idx) => {
+            let e = self.entry_at(idx)
+            let old_val = e.value
+            let prev_bytes = e.bytes
+            self.sub_bytes(prev_bytes)
+            e.value = value
+            e.bytes = 0L
+            $update_existing
+            e.bytes = bytes
+            self.cur_bytes += bytes
+            Replaced(old_val)
+          }
+          None => {
+            while (
+              self.active_len >= self.max_entries ||
+              bytes > self.max_bytes - self.cur_bytes
+            ) &&
+            self.tail != NONE {
+              match self.evict_victim() {
+                Some(pair) => if evicted is Some(buf) { buf.push(pair) }
+                None => break
+              }
+            }
+            let idx = self.alloc_slot($new_entry)
+            self.link_front(idx)
+            self.index[key] = idx
+            self.active_len += 1
+            self.cur_bytes += bytes
+            Inserted
+          }
+        }
+        if evicted is Some(buf) {
+          for pair in buf {
+            on_evict(pair.0, pair.1)
+          }
+        }
+        outcome
+      }
+    },
+  )
+  items.push(
+    doc_item(
+      [
+        "Inserts or replaces `key` with `value` consuming `bytes`, returning a",
+        "`PutOutcome` (`Inserted`, `Replaced(old_value)`, or `Rejected`). Oversized",
+        "writes (`bytes > max_bytes` or `bytes < 0`) and zero-capacity caches reject",
+        "atomically without disturbing existing entries.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::put(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+          value : $v_id,
+          bytes~ : Int64 = 0L,
+        ) -> PutOutcome[$v_id] {
+          self.put_internal(key, value, bytes, false, fn(_k, _v) { () })
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Inserts or replaces `key` with `value` consuming `bytes`, discarding the",
+        "`PutOutcome`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::set(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+          value : $v_id,
+          bytes~ : Int64 = 0L,
+        ) -> Unit {
+          let _ = self.put_internal(key, value, bytes, false, fn(_k, _v) { () })
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Inserts or replaces `key` with `value`, invoking",
+        "`on_evict(evicted_key, evicted_value)` for every entry evicted due to",
+        "capacity or byte-budget pressure. All internal mutations complete before",
+        "any callback runs, so reentrant calls into `self` are completely safe.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::set_evicting(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+          value : $v_id,
+          bytes~ : Int64 = 0L,
+          on_evict : ($k_id, $v_id) -> Unit raise?,
+        ) -> PutOutcome[$v_id] raise? {
+          self.put_internal(key, value, bytes, true, on_evict)
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns the cached value for `key` on hit (recording a hit), or invokes",
+        "`init()` on miss (recording a miss), inserts the result if it fits the",
+        "budget, and returns the value.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::get_or_insert(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+          init : () -> ($v_id, Int64) raise?,
+        ) -> $v_id raise? {
+          match self.get(key) {
+            Some(v) => v
+            None => {
+              let (v, bytes) = init()
+              let _ = self.put_internal(key, v, bytes, false, fn(_k, _v) { () })
+              v
+            }
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Fallible variant of `get_or_insert`. Returns `None` without inserting when",
+        "`init()` returns `None`.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::try_get_or_insert(
+          self : $ty_id[$k_id, $v_id],
+          key : $k_id,
+          init : () -> ($v_id, Int64)? raise?,
+        ) -> $v_id? raise? {
+          match self.get(key) {
+            Some(v) => Some(v)
+            None =>
+              match init() {
+                Some((v, bytes)) => {
+                  let _ = self.put_internal(key, v, bytes, false, fn(_k, _v) { () })
+                  Some(v)
+                }
+                None => None
+              }
+          }
+        }
+      },
+    ),
+  )
+  items.push(
+    @graft.quote! {
+      fn[$k_id : Eq + Hash, $v_id] $ty_id::resize_internal(
+        self : $ty_id[$k_id, $v_id],
+        max_entries : Int32,
+        max_bytes : Int64,
+        collect_evicted : Bool,
+        on_evict : ($k_id, $v_id) -> Unit raise?,
+      ) -> Int32 raise? {
+        self.max_entries = if max_entries < 0 { 0 } else { max_entries }
+        self.max_bytes = if max_bytes < 0L { 0L } else { max_bytes }
+        let evicted_buf : Array[($k_id, $v_id)]? = if collect_evicted {
+          Some([])
+        } else {
+          None
+        }
+        let mut evicted : Int32 = 0
+        while (self.active_len > self.max_entries || self.cur_bytes > self.max_bytes) &&
+              self.tail != NONE {
+          match self.evict_victim() {
+            Some(pair) => {
+              if evicted_buf is Some(buf) {
+                buf.push(pair)
+              }
+              evicted += 1
+            }
+            None => break
+          }
+        }
+        if evicted_buf is Some(buf) {
+          for pair in buf {
+            on_evict(pair.0, pair.1)
+          }
+        }
+        evicted
+      }
+    },
+  )
+  items.push(
+    doc_item(
+      [
+        "Updates `max_entries` and/or `max_bytes` (negative values clamped to `0`)",
+        "and evicts entries until both limits are satisfied. Returns the number",
+        "of entries evicted.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::resize(
+          self : $ty_id[$k_id, $v_id],
+          max_entries~ : Int32 = self.max_entries,
+          max_bytes~ : Int64 = self.max_bytes,
+        ) -> Int32 {
+          self.resize_internal(max_entries, max_bytes, false, fn(_k, _v) { () })
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Updates `max_entries` and/or `max_bytes` and invokes `on_evict` for each",
+        "evicted entry strictly after internal state updates finish (reentrancy-safe).",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::resize_evicting(
+          self : $ty_id[$k_id, $v_id],
+          max_entries~ : Int32 = self.max_entries,
+          max_bytes~ : Int64 = self.max_bytes,
+          on_evict : ($k_id, $v_id) -> Unit raise?,
+        ) -> Int32 raise? {
+          self.resize_internal(max_entries, max_bytes, true, on_evict)
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Retains only entries satisfying `keep(key, value)`, removing others",
+        "in-place by walking from tail to head with zero temporary allocations.",
+        "Returns the number of entries removed.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::retain(
+          self : $ty_id[$k_id, $v_id],
+          keep : ($k_id, $v_id) -> Bool raise?,
+        ) -> Int32 raise? {
+          let mut removed : Int32 = 0
+          let mut idx = self.tail
+          while idx != NONE {
+            let e = self.entry_at(idx)
+            let prev = e.prev
+            if !keep(e.key, e.value) {
+              let _ = self.remove_slot(idx)
+              removed += 1
+            }
+            idx = prev
+          }
+          removed
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Compacts the backing arena so vacant slots are reclaimed and active entries",
+        "are stored contiguously in head-to-tail order for optimal locality. O(1)",
+        "no-op when there are no vacant slots.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id : Eq + Hash, $v_id] $ty_id::compact(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Unit {
+          if self.free_head == NONE {
+            return
+          }
+          if self.active_len == 0 {
+            self.slots.clear()
+            self.head = NONE
+            self.tail = NONE
+            $compact_empty_hand
+            self.free_head = NONE
+            self.generation += 1UL
+            return
+          }
+          let n = self.active_len
+          let new_slots : Array[$slot_id[$k_id, $v_id]] = Array(capacity=n)
+          let mut cur = self.head
+          let mut new_idx = 0
+          $compact_init_hand
+          while cur != NONE {
+            let e = self.entry_at(cur)
+            let next = e.next
+            $compact_track_hand
+            let prev_new = if new_idx == 0 { NONE } else { new_idx - 1 }
+            let next_new = if new_idx + 1 == n { NONE } else { new_idx + 1 }
+            new_slots.push(Occupied($compact_entry))
+            self.index[e.key] = new_idx
+            new_idx += 1
+            cur = next
+          }
+          self.slots = new_slots
+          self.head = 0
+          self.tail = n - 1
+          $compact_set_hand
+          self.free_head = NONE
+          self.generation += 1UL
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Returns the current number of slots allocated in the backing arena",
+        "(active + vacant).",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::capacity_slots(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Int32 {
+          self.slots.length()
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Clears all cached entries, releases arena backing memory, and resets byte",
+        "usage to zero while preserving cumulative statistics counters.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::clear(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Unit {
+          self.index.clear()
+          self.slots.clear()
+          self.head = NONE
+          self.tail = NONE
+          $clear_hand
+          self.free_head = NONE
+          self.active_len = 0
+          self.cur_bytes = 0L
+          self.generation += 1UL
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      ["Resets cumulative `hits`, `misses`, `evictions`, and `evicted_bytes`."],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::reset_stats(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Unit {
+          self.hits = 0UL
+          self.misses = 0UL
+          self.evictions = 0UL
+          self.evicted_bytes = 0UL
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Lazy iterator yielding `(key, value)` pairs from head (MRU/newest) to",
+        "tail (LRU/oldest) without mutating order or counters. Terminates safely",
+        "if the cache is mutated during iteration.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::iter_mru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Iter[($k_id, $v_id)] {
+          let expected_gen = self.generation
+          let mut idx = self.head
+          Iter(fn() {
+            if self.generation != expected_gen || idx == NONE {
+              return None
+            }
+            match self.slots.get(idx) {
+              Some(Occupied(e)) => {
+                idx = e.next
+                Some((e.key, e.value))
+              }
+              _ => {
+                idx = NONE
+                None
+              }
+            }
+          })
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Lazy iterator yielding `(key, value)` pairs from tail (LRU/oldest) to",
+        "head (MRU/newest) without mutating order or counters. Terminates safely",
+        "if the cache is mutated during iteration.",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::iter_lru(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Iter[($k_id, $v_id)] {
+          let expected_gen = self.generation
+          let mut idx = self.tail
+          Iter(fn() {
+            if self.generation != expected_gen || idx == NONE {
+              return None
+            }
+            match self.slots.get(idx) {
+              Some(Occupied(e)) => {
+                idx = e.prev
+                Some((e.key, e.value))
+              }
+              _ => {
+                idx = NONE
+                None
+              }
+            }
+          })
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Lazy iterator yielding `(key, value)` pairs from head to tail (alias of",
+        "`iter_mru` for `for pair in cache`).",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::iter(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Iter[($k_id, $v_id)] {
+          self.iter_mru()
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      [
+        "Lazy `Iter2` yielding `key, value` pairs from head to tail (enables",
+        "`for k, v in cache`).",
+      ],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::iter2(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Iter2[$k_id, $v_id] {
+          Iter2(self.iter_mru())
+        }
+      },
+    ),
+  )
+  items.push(
+    doc_item(
+      ["Returns `true` if any cached entry satisfies `pred(key, value)`."],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::any(
+          self : $ty_id[$k_id, $v_id],
+          pred : ($k_id, $v_id) -> Bool raise?,
+        ) -> Bool raise? {
+          let mut idx = self.head
+          while idx != NONE {
+            let e = self.entry_at(idx)
+            if pred(e.key, e.value) {
+              return true
+            }
+            idx = e.next
+          }
+          false
+        }
+      },
+    ),
+  )
+  items.push(
+    @graft.quote! {
+      pub fn[$k_id, $v_id] $ty_id::is_empty(
+        self : $ty_id[$k_id, $v_id],
+      ) -> Bool {
+        self.active_len == 0
+      }
+    },
+  )
+  items.push(
+    quote_simple_getter(ty_id, k_id, v_id, "length", "Int32", "active_len"),
+  )
+  items.push(
+    quote_simple_getter(ty_id, k_id, v_id, "bytes", "Int64", "cur_bytes"),
+  )
+  items.push(
+    quote_simple_getter(
+      ty_id,
+      k_id,
+      v_id,
+      "max_entries",
+      "Int32",
+      "max_entries",
+    ),
+  )
+  items.push(
+    quote_simple_getter(ty_id, k_id, v_id, "max_bytes", "Int64", "max_bytes"),
+  )
+  items.push(quote_simple_getter(ty_id, k_id, v_id, "hits", "UInt64", "hits"))
+  items.push(
+    quote_simple_getter(ty_id, k_id, v_id, "misses", "UInt64", "misses"),
+  )
+  items.push(
+    quote_simple_getter(ty_id, k_id, v_id, "evictions", "UInt64", "evictions"),
+  )
+  items.push(
+    quote_simple_getter(
+      ty_id,
+      k_id,
+      v_id,
+      "evicted_bytes",
+      "UInt64",
+      "evicted_bytes",
+    ),
+  )
+  items.push(
+    doc_item(
+      ["Returns a point-in-time occupancy and cumulative counter snapshot."],
+      @graft.quote! {
+        pub fn[$k_id, $v_id] $ty_id::stats(
+          self : $ty_id[$k_id, $v_id],
+        ) -> Stats {
+          {
+            entries: self.active_len,
+            bytes: self.cur_bytes,
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            evicted_bytes: self.evicted_bytes,
+          }
+        }
+      },
+    ),
+  )
+
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="arena_cache \{ty}[\{k}, \{v}] (policy=\{policy})",
+  )
+}

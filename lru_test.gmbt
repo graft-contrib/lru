@@ -1,0 +1,361 @@
+///|
+test "Lru evicts oldest entry, touches on hit, and exposes MRU/LRU order" {
+  let lru : @lru.Lru[String, Int32] = @lru.Lru::new(2)
+  assert_true(lru.is_empty())
+  assert_eq(lru.put("a", 1), @lru.Inserted)
+  assert_eq(lru.put("b", 2), @lru.Inserted)
+  assert_eq(lru.peek_mru(), Some(("b", 2)))
+  assert_eq(lru.peek_lru(), Some(("a", 1)))
+  assert_eq(lru.get("a"), Some(1))
+  assert_eq(lru.iter_mru().to_array(), [("a", 1), ("b", 2)])
+  assert_eq(lru.iter_lru().to_array(), [("b", 2), ("a", 1)])
+  assert_eq(lru.put("c", 3), @lru.Inserted)
+  assert_eq(lru.evictions(), 1UL)
+  assert_eq(lru.get("b"), None)
+  assert_eq(lru.get("a"), Some(1))
+  assert_eq(lru.get("c"), Some(3))
+}
+
+///|
+test "Lru PutOutcome distinguishes Inserted, Replaced, and Rejected" {
+  let lru : @lru.Lru[String, String] = @lru.Lru::new(8, max_bytes=10L)
+  let r1 = lru.put("a", "first", bytes=6L)
+  assert_eq(r1, @lru.Inserted)
+  assert_true(r1.is_accepted())
+  assert_eq(r1.replaced(), None)
+  assert_eq(lru.entry_bytes("a"), Some(6L))
+
+  let r_big = lru.put("big", "too-big", bytes=12L)
+  assert_eq(r_big, @lru.Rejected)
+  assert_true(!r_big.is_accepted())
+  assert_eq(lru.put("a", "oversized-overwrite", bytes=11L), @lru.Rejected)
+  assert_eq(lru.peek("a"), Some("first"))
+  assert_eq(lru.put("neg", "bad", bytes=-1L), @lru.Rejected)
+  assert_eq(lru.bytes(), 6L)
+
+  let evicted : Array[(String, String)] = []
+  let r2 = lru.set_evicting(
+    "b",
+    "second",
+    bytes=6L,
+    fn(k, v) { evicted.push((k, v)) },
+  )
+  assert_eq(r2, @lru.Inserted)
+  assert_eq(evicted, [("a", "first")])
+  assert_eq(lru.evictions(), 1UL)
+  assert_eq(lru.evicted_bytes(), 6UL)
+
+  let r3 = lru.put("b", "replaced", bytes=4L)
+  assert_eq(r3, @lru.Replaced("second"))
+  assert_eq(r3.replaced(), Some("second"))
+  assert_eq(lru.entry_bytes("b"), Some(4L))
+  lru.set("c", "third", bytes=6L)
+  assert_eq(lru.bytes(), 10L)
+}
+
+///|
+test "Lru negative constructor args clamp to 0 and zero capacity rejects writes" {
+  let lru : @lru.Lru[String, Int32] = @lru.Lru::new(-5, max_bytes=-10L)
+  assert_eq(lru.max_entries(), 0)
+  assert_eq(lru.max_bytes(), 0L)
+  assert_eq(lru.put("x", 1, bytes=0L), @lru.Rejected)
+  assert_true(lru.is_empty())
+}
+
+///|
+test "Lru pop, demote, get_or_insert, resize_evicting, compact, and iterator guard" {
+  let lru : @lru.Lru[String, Int32] = @lru.Lru::new(4, max_bytes=40L)
+  assert_eq(lru.get_or_insert("a", fn() { (1, 10L) }), 1)
+  assert_eq(lru.get_or_insert("a", fn() { (99, 10L) }), 1)
+  assert_eq(lru.try_get_or_insert("skip", fn() { None }), None)
+  assert_eq(lru.try_get_or_insert("b", fn() { Some((2, 10L)) }), Some(2))
+  assert_eq(lru.try_get_or_insert("c", fn() { Some((3, 10L)) }), Some(3))
+  assert_eq(lru.try_get_or_insert("d", fn() { Some((4, 10L)) }), Some(4))
+
+  lru.demote("d")
+  assert_eq(lru.peek_lru(), Some(("d", 4)))
+  assert_eq(lru.pop_lru(), Some(("d", 4)))
+  assert_eq(lru.pop_mru(), Some(("c", 3)))
+  assert_eq(lru.evictions(), 0UL)
+
+  let resized_evicted : Array[(String, Int32)] = []
+  assert_eq(
+    lru.resize_evicting(
+      max_bytes=10L,
+      fn(k, v) { resized_evicted.push((k, v)) },
+    ),
+    1,
+  )
+  assert_eq(resized_evicted, [("a", 1)])
+  assert_eq(lru.capacity_slots(), 4)
+  lru.compact()
+  assert_eq(lru.capacity_slots(), 1)
+  assert_eq(lru.peek_mru(), Some(("b", 2)))
+
+  // Mutating mid-iteration terminates iterator safely without aborting.
+  let it = lru.iter_mru()
+  lru.set("e", 5, bytes=0L)
+  assert_eq(it.next(), None)
+
+  assert_eq(lru.pop("b"), Some(2))
+  assert_eq(lru.pop("e"), Some(5))
+  assert_true(lru.is_empty())
+  lru.reset_stats()
+  assert_eq(
+    lru.stats(),
+    {
+      entries: 0,
+      bytes: 0L,
+      max_entries: 4,
+      max_bytes: 10L,
+      hits: 0UL,
+      misses: 0UL,
+      evictions: 0UL,
+      evicted_bytes: 0UL,
+    },
+  )
+}
+
+///|
+priv suberror Boom {
+  Boom
+}
+
+///|
+test "Lru iter, iter2, and raise? HOF error propagation" {
+  let lru : @lru.Lru[String, Int32] = @lru.Lru::new(2)
+  lru.set("a", 1)
+  lru.set("b", 2)
+  assert_eq(lru.length(), 2)
+  assert_eq(lru.iter().to_array(), [("b", 2), ("a", 1)])
+  let pairs : Array[(String, Int32)] = []
+  for k, v in lru.iter2() {
+    pairs.push((k, v))
+  }
+  assert_eq(pairs, [("b", 2), ("a", 1)])
+
+  let mut raised = false
+  let _ = lru.get_or_insert("missing", () => raise Boom) catch {
+    Boom => {
+      raised = true
+      0
+    }
+    _ => 0
+  }
+  assert_true(raised)
+  assert_eq(lru.length(), 2)
+
+  let mut retain_raised = false
+  let _ = lru.retain((k, _) => if k == "a" { raise Boom } else { true }) catch {
+    Boom => {
+      retain_raised = true
+      0
+    }
+    _ => 0
+  }
+  assert_true(retain_raised)
+
+  let mut evict_raised = false
+  let _ = lru.set_evicting("c", 3, (_, _) => raise Boom) catch {
+    Boom => {
+      evict_raised = true
+      @lru.Rejected
+    }
+    _ => @lru.Rejected
+  }
+  assert_true(evict_raised)
+
+  let mut resize_raised = false
+  let _ = lru.resize_evicting(max_entries=0, (_, _) => raise Boom) catch {
+    Boom => {
+      resize_raised = true
+      0
+    }
+    _ => 0
+  }
+  assert_true(resize_raised)
+}
+
+///|
+test "Sieve scan-resistant eviction, visited-bit semantics, and Stats formatting" {
+  let sieve : @lru.Sieve[String, Int32] = @lru.Sieve::new(3, max_bytes=30L)
+  assert_eq(sieve.put("hot", 1, bytes=10L), @lru.Inserted)
+  assert_eq(sieve.put("warm", 2, bytes=10L), @lru.Inserted)
+  assert_eq(sieve.put("cold", 3, bytes=10L), @lru.Inserted)
+  assert_eq(sieve.peek_visited("hot"), Some(false))
+
+  // Access "hot": flips visited=true with zero list relinking (stays at tail).
+  assert_eq(sieve.get("hot"), Some(1))
+  assert_eq(sieve.peek_visited("hot"), Some(true))
+  assert_eq(sieve.peek_lru(), Some(("hot", 1)))
+
+  // Inserting "scan1": hand sees "hot" (visited=true -> clears to false),
+  // advances to "warm" (visited=false -> evicts "warm"), keeping "hot"
+  let evicted : Array[(String, Int32)] = []
+  assert_eq(
+    sieve.set_evicting(
+      "scan1",
+      4,
+      bytes=10L,
+      fn(k, v) { evicted.push((k, v)) },
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(evicted, [("warm", 2)])
+  assert_eq(sieve.peek("hot"), Some(1))
+  assert_eq(sieve.peek_visited("hot"), Some(false))
+  assert_eq(sieve.peek("warm"), None)
+
+  // Re-touch "hot" and stream one-hit scan keys: "hot" survives every scan.
+  assert_eq(sieve.get("hot"), Some(1))
+  assert_eq(sieve.put("scan2", 5, bytes=10L), @lru.Inserted)
+  assert_eq(sieve.get("hot"), Some(1))
+  assert_eq(sieve.put("scan3", 6, bytes=10L), @lru.Inserted)
+  assert_eq(sieve.peek("hot"), Some(1))
+
+  // Stats hit_rate & format!-backed summary
+  let _ = sieve.get("missing")
+  let st = sieve.stats()
+  assert_eq(st.hits, 3UL)
+  assert_eq(st.misses, 1UL)
+  assert_eq(st.hit_rate(), 0.75)
+  assert_eq(st.summary(), "entries=3/3 bytes=30/30 hits=3 misses=1 evictions=3")
+
+  let empty_st = (@lru.Lru::new(4) : @lru.Lru[String, Int32]).stats()
+  assert_eq(empty_st.hit_rate(), 0.0)
+}
+
+///|
+test "export_mbt concrete warm_lru_* and warm_sieve_* entrypoints" {
+  let lru_b : @lru.Lru[String, Bytes] = @lru.Lru::new(4, max_bytes=10L)
+  let acc1 = @lru.warm_lru_bytes(
+    lru_b,
+    [
+      ("a", b"\x01\x02", 2L),
+      ("b", b"\x03\x04\x05", 3L),
+      ("oversized", b"\xFF", 99L),
+    ],
+  )
+  assert_eq(acc1, 2)
+  assert_eq(lru_b.bytes(), 5L)
+
+  let sieve_s : @lru.Sieve[String, String] = @lru.Sieve::new(2, max_bytes=20L)
+  let acc2 = @lru.warm_sieve_string(
+    sieve_s,
+    [("k1", "alpha", 5L), ("k2", "beta", 4L), ("k3", "gamma", 5L)],
+  )
+  assert_eq(acc2, 3)
+  assert_eq(sieve_s.length(), 2)
+  assert_eq(sieve_s.evictions(), 1UL)
+}
+
+///|
+test "Bucket::put with per-bucket max_bytes < coord.max_bytes does not over-evict sibling buckets" {
+  let coord = @lru.BudgetCoord::new(100L)
+  let sibling : @lru.Bucket[String, Int32] = @lru.Bucket::new(
+    4,
+    coord,
+    max_bytes=100L,
+  )
+  let capped : @lru.Bucket[String, Int32] = @lru.Bucket::new(
+    4,
+    coord,
+    max_bytes=50L,
+  )
+
+  // Put globally oldest entry into sibling (50 bytes), then 50 bytes into capped.
+  assert_eq(sibling.put("sib", 1, bytes=50L), @lru.Inserted)
+  assert_eq(capped.put("a", 10, bytes=25L), @lru.Inserted)
+  assert_eq(capped.put("b", 20, bytes=25L), @lru.Inserted)
+  assert_eq(coord.total_bytes(), 100L)
+
+  // Fresh insert of 25 bytes into capped MUST evict capped's own LRU ("a", 25L)
+  // first, freeing 25 bytes locally so global budget (100L) is satisfied with
+  // no cross-bucket eviction of older sibling "sib"
+  assert_eq(capped.put("c", 30, bytes=25L), @lru.Inserted)
+  assert_eq(sibling.peek("sib"), Some(1))
+  assert_eq(capped.peek("a"), None)
+  assert_eq(capped.peek("b"), Some(20))
+  assert_eq(capped.peek("c"), Some(30))
+  assert_eq(capped.bytes(), 50L)
+  assert_eq(coord.total_bytes(), 100L)
+  assert_eq(coord.cross_evictions(), 0UL)
+
+  // Growing replacement of "c" from 25 -> 40 bytes MUST evict capped's own
+  // local LRU ("b", 25L) first instead of touching sibling "sib".
+  assert_eq(capped.put("c", 31, bytes=40L), @lru.Replaced(30))
+  assert_eq(sibling.peek("sib"), Some(1))
+  assert_eq(capped.peek("b"), None)
+  assert_eq(capped.peek("c"), Some(31))
+  assert_eq(capped.bytes(), 40L)
+  assert_eq(coord.total_bytes(), 90L)
+  assert_eq(coord.cross_evictions(), 0UL)
+
+  // Exceeding per-bucket max_bytes rejects atomically without evicting anything.
+  assert_eq(capped.put("too_big", 99, bytes=51L), @lru.Rejected)
+  assert_eq(sibling.peek("sib"), Some(1))
+  assert_eq(capped.peek("c"), Some(31))
+  assert_eq(coord.total_bytes(), 90L)
+}
+
+///|
+test "LogicalClock using/given TTL helpers and open_bucket" {
+  given clock : @lru.LogicalClock = @lru.LogicalClock::new(start=10UL)
+  let ttl_cache : @lru.Lru[String, @lru.TtlEntry[String]] = @lru.Lru::new(
+    4,
+    max_bytes=64L,
+  )
+  assert_eq(@lru.ttl_put(ttl_cache, "a", "alpha", 5UL, 8L), @lru.Inserted)
+  assert_eq(@lru.ttl_put(ttl_cache, "b", "beta", 20UL, 8L), @lru.Inserted)
+  assert_eq(@lru.ttl_get(ttl_cache, "a"), Some("alpha"))
+  assert_eq(
+    @lru.ttl_put(ttl_cache, "a", "alpha2", 5UL, 8L),
+    @lru.Replaced("alpha"),
+  )
+  assert_eq(@lru.ttl_get(ttl_cache, "a"), Some("alpha2"))
+
+  // Advance clock past "a"'s TTL (expires_at = 15), but before "b"'s (expires_at = 30)
+  assert_eq(clock.advance(5UL), 15UL)
+  assert_eq(@lru.ttl_get(ttl_cache, "a"), None)
+  assert_eq(ttl_cache.length(), 1)
+  assert_eq(@lru.ttl_get(ttl_cache, "b"), Some("beta"))
+
+  // Advance past "b" and purge
+  assert_eq(clock.advance(15UL), 30UL)
+  assert_eq(@lru.ttl_purge_expired(ttl_cache), 1)
+  assert_true(ttl_cache.is_empty())
+
+  // Replacing an already-expired key returns Inserted (not Replaced(stale))
+  assert_eq(@lru.ttl_put(ttl_cache, "exp", "stale", 5UL, 8L), @lru.Inserted)
+  let _ = clock.advance(5UL)
+  assert_eq(@lru.ttl_put(ttl_cache, "exp", "fresh", 5UL, 8L), @lru.Inserted)
+  assert_eq(@lru.ttl_get(ttl_cache, "exp"), Some("fresh"))
+  assert_eq(ttl_cache.evictions(), 0UL)
+
+  // Saturating UInt64 TTL addition at UInt64::max_value never wraps & expires early
+  let u64_max : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
+  assert_eq(
+    @lru.ttl_put(ttl_cache, "immortal", "stay", u64_max, 8L),
+    @lru.Inserted,
+  )
+  assert_eq(@lru.ttl_get(ttl_cache, "immortal"), Some("stay"))
+  let _ = clock.advance(1_000_000UL)
+  assert_eq(@lru.ttl_get(ttl_cache, "immortal"), Some("stay"))
+
+  // Clock advance saturates at UInt64::max_value without wrapping around
+  given near_max : @lru.LogicalClock = @lru.LogicalClock::new(
+    start=u64_max - 3UL,
+  )
+  assert_eq(near_max.advance(10UL), u64_max)
+  assert_eq(near_max.tick(), u64_max)
+
+  // Ambient `using (coord : @lru.BudgetCoord)` bucket opener
+  given coord : @lru.BudgetCoord = @lru.BudgetCoord::new(64L)
+  let b1 : @lru.Bucket[String, Int32] = @lru.open_bucket(4, 32L)
+  let b2 : @lru.Bucket[String, Int32] = @lru.open_bucket(4, 32L)
+  assert_eq(b1.put("x", 1, bytes=24L), @lru.Inserted)
+  assert_eq(b2.put("y", 2, bytes=24L), @lru.Inserted)
+  assert_eq(coord.total_bytes(), 48L)
+  assert_eq(b2.put("z", 3, bytes=24L), @lru.Inserted)
+  assert_eq(coord.total_bytes(), 48L)
+}

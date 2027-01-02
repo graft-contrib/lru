@@ -1,0 +1,816 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct User {
+  id : Int32
+  name : String
+  active : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Glyph {
+  codepoint : Char
+  width : Int32
+  height : Int32
+  bitmap : Bytes
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Shader {
+  stage : String
+  spirv : Bytes
+  workgroup : Int32
+}
+
+///|
+/// Schema struct demonstrating zero-macro `FromStruct[T]` RowCache construction.
+pub(all) struct RenderCacheSchema {
+  users : User
+  glyphs : Glyph
+  shaders : Shader
+}
+
+///|
+priv suberror FetchErr {
+  NotFound(String)
+  UpstreamDown
+}
+
+///|
+/// Custom domain `Weigher` implementing associated types `Key` and `Value`.
+priv struct GlyphWeigher {
+  header_bytes : Int64
+}
+
+///|
+impl @row.Weigher for GlyphWeigher {
+  type Key = UInt32
+  type Value = Glyph
+  fn weight(self, _key, value) {
+    self.header_bytes + value.bitmap.length().to_int64()
+  }
+}
+
+///|
+fn render_greeting(user_id : String) using (
+  ctx : @lru.WeightedCache[String, String],
+) -> String raise FetchErr {
+  @row.memoize(
+    user_id,
+    fn(k) -> String raise FetchErr {
+      if k == "missing" {
+        raise NotFound(k)
+      }
+      "hello:\{k}"
+    },
+  )
+}
+
+///|
+fn load_user_in_scope(key : String) using (
+  cache : @row.RowCacheStore[#(
+    users : @lru.Bucket[String, User],
+    glyphs : @lru.Bucket[String, Glyph],
+    shaders : @lru.Bucket[String, Shader],
+  )],
+) -> User? {
+  @row.row_get[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+    cache,
+    key,
+  )
+}
+
+///|
+test "lru/row: associated-type Weigher, get_or_compute, and raise? polymorphism" {
+  let cache : @lru.Lru[UInt32, Glyph] = @lru.Lru::new(8, max_bytes=32L)
+  let weigher : GlyphWeigher = { header_bytes: 8L, }
+  let mut calls = 0
+
+  // Non-raising compute path (raise? instantiates to pure)
+  let g1 = @row.get_or_compute(
+    cache,
+    65U,
+    weigher,
+    fn(_k) {
+      calls += 1
+      { codepoint: 'A', width: 8, height: 12, bitmap: b"\x01\x02\x03\x04", }
+    },
+  )
+  assert_eq(calls, 1)
+  assert_eq(g1.codepoint, 'A')
+  assert_eq(cache.entry_bytes(65U), Some(12L))
+
+  // Cache hit skips compute
+  let g1_again = @row.get_or_compute(
+    cache,
+    65U,
+    weigher,
+    fn(_k) {
+      calls += 1
+      { codepoint: 'Z', width: 1, height: 1, bitmap: b"", }
+    },
+  )
+  assert_eq(calls, 1)
+  assert_eq(g1_again, g1)
+
+  // Raising compute path (raise? instantiates to FetchErr) propagates
+  let mut caught = false
+  let _ = @row.get_or_compute(
+    cache,
+    99U,
+    weigher,
+    fn(k) {
+      ignore(k)
+      raise UpstreamDown
+    },
+  ) catch {
+    UpstreamDown => {
+      caught = true
+      g1
+    }
+    _ => abort("unexpected error")
+  }
+  assert_true(caught)
+  assert_eq(cache.peek(99U), None)
+
+  // try_get_or_compute skips insertion on None
+  let skip = @row.try_get_or_compute(cache, 100U, weigher, fn(_k) { None })
+  assert_eq(skip, None)
+  assert_eq(cache.contains(100U), false)
+
+  // Built-in BytesWeigher + Sieve weighted memoization
+  let sc : @lru.Sieve[String, Bytes] = @lru.Sieve::new(4, max_bytes=16L)
+  let bw : @lru.BytesWeigher[String] = @lru.BytesWeigher::new(overhead=4L)
+  let payload = @row.sieve_get_or_compute(
+    sc,
+    "k",
+    bw,
+    fn(_) { b"\xAA\xBB\xCC" },
+  )
+  assert_eq(payload, b"\xAA\xBB\xCC")
+  assert_eq(sc.entry_bytes("k"), Some(7L))
+
+  // FixedWeigher + put_weighted
+  let fc : @lru.Lru[String, Int32] = @lru.Lru::new(4, max_bytes=32L)
+  let fw : @lru.FixedWeigher[String, Int32] = @lru.FixedWeigher::new(8L)
+  assert_eq(@row.put_weighted(fc, "x", 42, fw), @lru.Inserted)
+  assert_eq(fc.entry_bytes("x"), Some(8L))
+}
+
+///|
+test "lru/row: using/given ambient cache & weigher scoped memoization" {
+  let c : @lru.Lru[String, String] = @lru.Lru::new(4, max_bytes=128L)
+  let w : @lru.KeyedStringWeigher = { overhead: 8L, }
+  given ctx : @lru.WeightedCache[String, String] = @row.weighted_cache(c, w)
+
+  // Helper uses ambient `ctx` without passing cache or weigher explicitly
+  assert_eq(render_greeting("alice"), "hello:alice")
+  assert_eq(c.hits(), 0UL)
+  assert_eq(c.misses(), 1UL)
+  assert_eq(render_greeting("alice"), "hello:alice")
+  assert_eq(c.hits(), 1UL)
+
+  // Raising error path inside ambient helper
+  let mut caught_not_found = false
+  let _ = render_greeting("missing") catch {
+    NotFound(k) => {
+      assert_eq(k, "missing")
+      caught_not_found = true
+      ""
+    }
+    _ => abort("unexpected error")
+  }
+  assert_true(caught_not_found)
+  let miss : String? = @row.cached_peek("missing", using c)
+  assert_eq(miss, None)
+
+  // Ambient memo_put + try_memoize + explicit using overrides
+  assert_eq(@row.memo_put("bob", "hi"), @lru.Inserted)
+  let got : String? = @row.cached_get("bob", using c)
+  assert_eq(got, Some("hi"))
+  let opt_none : String? = @row.try_memoize("nope", fn(_) { (None : String?) })
+  assert_eq(opt_none, None)
+  assert_true(@row.cached_invalidate[String, String]("bob", using c))
+  assert_eq(@row.cached_stats[String, String](using c).entries, 1)
+
+  // Ambient structural weighted cache for pub(all) struct
+  let uc : @lru.Lru[Int32, User] = @lru.Lru::new(4, max_bytes=128L)
+  given uctx : @lru.WeightedCache[Int32, User] = @row.struct_weighted_cache[Int32, User](
+    uc,
+    4L,
+  )
+  let loaded = @row.memoize(1, id => User::{ id, name: "ada", active: true, })
+  assert_eq(loaded.name, "ada")
+  assert_eq(uc.entry_bytes(1), Some(15L))
+}
+
+///|
+test "lru/row: zero-macro structural Measurable via FromStruct[T] + All" {
+  let u : User = { id: 7, name: "ada", active: true, }
+  // 4 (Int32) + 6 (String len 3 * 2) + 1 (Bool) = 11 bytes
+  assert_eq(@row.measure_struct(u), 11L)
+
+  let g : Glyph = {
+    codepoint: 'G',
+    width: 16,
+    height: 16,
+    bitmap: b"\x01\x02\x03\x04\x05",
+  }
+  // 4 (Char) + 4 + 4 + 5 (Bytes) = 17 bytes
+  assert_eq(@row.measure_struct(g), 17L)
+
+  let row_bytes = @row.measure_row(#(a = 10, b = "hi", c = b"\x00\x01"))
+  assert_eq(row_bytes, 10L)
+
+  let cache : @lru.Lru[String, Glyph] = @lru.Lru::new(4, max_bytes=30L)
+  assert_eq(@row.put_struct(cache, "G", g, 3L), @lru.Inserted)
+  assert_eq(cache.entry_bytes("G"), Some(20L))
+
+  let g2 = @row.get_or_compute_struct[String, Glyph](
+    cache,
+    "H",
+    3L,
+    fn(_) {
+      {
+        codepoint: 'H',
+        width: 16,
+        height: 16,
+        bitmap: b"\x11\x12\x13\x14\x15",
+      }
+    },
+  )
+  assert_eq(g2.codepoint, 'H')
+  assert_eq(cache.peek("G"), None)
+  assert_eq(cache.bytes(), 20L)
+}
+
+///|
+test "lru/row: Rank-1 HKT CacheTransform over Lru, Sieve, and PutOutcome" {
+  let lru : @lru.Lru[String, Int32] = @lru.Lru::new(4, max_bytes=40L)
+  assert_eq(lru.put("a", 1, bytes=10L), @lru.Inserted)
+  assert_eq(lru.put("b", 2, bytes=12L), @lru.Inserted)
+  assert_eq(lru.get("a"), Some(1)) // MRU order: a, b
+
+  let to_label : (Int32) -> String = fn(n) { "v=\{n * 10}" }
+  let doubled : @lru.Lru[String, String] = @row.transform_cached[@lru.Lru[String, _], Int32, String](
+    lru,
+    to_label,
+  )
+  assert_eq(doubled.iter_mru().to_array(), [("a", "v=10"), ("b", "v=20")])
+  assert_eq(doubled.entry_bytes("a"), Some(10L))
+  assert_eq(doubled.entry_bytes("b"), Some(12L))
+  assert_eq(doubled.max_bytes(), 40L)
+
+  let sieve : @lru.Sieve[String, Int32] = @lru.Sieve::new(4, max_bytes=40L)
+  assert_eq(sieve.put("x", 3, bytes=8L), @lru.Inserted)
+  assert_eq(sieve.put("y", 4, bytes=8L), @lru.Inserted)
+  assert_eq(sieve.get("x"), Some(3))
+  let add_100 : (Int32) -> Int32 = fn(n) { n + 100 }
+  let sieve2 : @lru.Sieve[String, Int32] = @row.transform_cached[@lru.Sieve[String, _], Int32, Int32](
+    sieve,
+    add_100,
+  )
+  assert_eq(sieve2.peek("x"), Some(103))
+  assert_eq(sieve2.peek_visited("x"), Some(true))
+  assert_eq(sieve2.peek_visited("y"), Some(false))
+
+  let out : @lru.PutOutcome[Int32] = @lru.Replaced(5)
+  let fmt_old : (Int32) -> String = fn(n) { "old=\{n}" }
+  let out2 : @lru.PutOutcome[String] = @row.transform_cached[@lru.PutOutcome[_], Int32, String](
+    out,
+    fmt_old,
+  )
+  assert_eq(out2, @lru.Replaced("old=5"))
+}
+
+///|
+test "lru/row: RowCache coordinated cross-bucket eviction, unified stats row, and all-hit sequence" {
+  let rc = @row.new_row_cache[#(
+    users : User,
+    glyphs : Glyph,
+    shaders : Shader,
+  )](100L, 8)
+  assert_eq(
+    @row.row_bucket_names[#(users : User, glyphs : Glyph, shaders : Shader)](),
+    ["users", "glyphs", "shaders"],
+  )
+
+  let u1 : User = { id: 1, name: "alice", active: true, }
+  let g1 : Glyph = {
+    codepoint: 'A',
+    width: 8,
+    height: 8,
+    bitmap: b"\x01\x02\x03\x04",
+  }
+  let s1 : Shader = {
+    stage: "frag",
+    spirv: b"\x00\x01\x02\x03",
+    workgroup: 64,
+  }
+
+  // Insert 30 + 40 + 30 = 100 bytes across 3 differently-typed buckets
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+      u1,
+      30L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "glyphs"](
+      rc,
+      "g1",
+      g1,
+      40L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s1",
+      s1,
+      30L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(rc.budget.total_bytes(), 100L)
+  assert_eq(rc.budget.remaining_bytes(), 0L)
+
+  // All-hit transactional snapshot
+  let all_hit = @row.row_get_all_present[#(
+    users : User,
+    glyphs : Glyph,
+    shaders : Shader,
+  )](rc, #(users = "u1", glyphs = "g1", shaders = "s1"))
+  assert_true(all_hit is Some(_))
+  match all_hit {
+    Some(vals) => {
+      assert_eq(vals.users, u1)
+      assert_eq(vals.glyphs, g1)
+      assert_eq(vals.shaders, s1)
+    }
+    None => abort("expected all-hit snapshot")
+  }
+
+  // Touch "u1" and "s1", making "g1" globally oldest
+  assert_eq(
+    @row.row_get[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+    ),
+    Some(u1),
+  )
+  assert_eq(
+    @row.row_get[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s1",
+    ),
+    Some(s1),
+  )
+
+  // Insert 40-byte shader -> must evict globally oldest "g1" from glyphs
+  let s2 : Shader = { stage: "vert", spirv: b"\xAA\xBB", workgroup: 32, }
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s2",
+      s2,
+      40L,
+    ),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "glyphs"](
+      rc,
+      "g1",
+    ),
+    None,
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+    ),
+    Some(u1),
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s1",
+    ),
+    Some(s1),
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s2",
+    ),
+    Some(s2),
+  )
+  assert_eq(rc.budget.total_bytes(), 100L)
+  assert_eq(rc.budget.cross_evictions(), 1UL)
+  assert_eq(rc.budget.cross_evicted_bytes(), 40UL)
+
+  // Transactional all-hit now returns None because glyphs missed
+  assert_eq(
+    @row.row_get_all_present[#(users : User, glyphs : Glyph, shaders : Shader)](
+      rc,
+      #(users = "u1", glyphs = "g1", shaders = "s1"),
+    ),
+    None,
+  )
+
+  // Oversized write rejects atomically without disturbing any bucket
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "huge",
+      u1,
+      101L,
+    ),
+    @lru.Rejected,
+  )
+  assert_eq(rc.budget.total_bytes(), 100L)
+
+  // Replacing existing entry with larger bytes protects itself & evicts oldest ("s2")
+  let u1_big : User = { id: 1, name: "alice-updated", active: true, }
+  assert_eq(
+    @row.row_put[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+      u1_big,
+      60L,
+    ),
+    @lru.Replaced(u1),
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+    ),
+    Some(u1_big),
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s2",
+    ),
+    None,
+  )
+  assert_eq(rc.budget.total_bytes(), 90L)
+
+  // Unified stats row & aggregate summary
+  let stats = @row.row_stats[#(users : User, glyphs : Glyph, shaders : Shader)](
+    rc,
+  )
+  assert_eq(stats.users.entries, 1)
+  assert_eq(stats.glyphs.entries, 0)
+  assert_eq(stats.shaders.entries, 1)
+  let sum = @row.row_summary[#(users : User, glyphs : Glyph, shaders : Shader)](
+    rc,
+  )
+  assert_eq(sum.bucket_count, 3)
+  assert_eq(sum.entries, 2)
+  assert_eq(sum.bytes, 90L)
+  assert_eq(sum.bytes, rc.budget.total_bytes())
+  assert_true(sum.summary().contains("buckets=3"))
+  assert_true(sum.hit_rate() > 0.0)
+
+  // Global resize shrinks budget across all buckets in global LRU order
+  assert_eq(
+    @row.row_resize[#(users : User, glyphs : Glyph, shaders : Shader)](rc, 60L),
+    1,
+  )
+  assert_eq(rc.budget.total_bytes(), 60L)
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "shaders"](
+      rc,
+      "s1",
+    ),
+    None,
+  )
+  assert_eq(
+    @row.row_peek[#(users : User, glyphs : Glyph, shaders : Shader), "users"](
+      rc,
+      "u1",
+    ),
+    Some(u1_big),
+  )
+
+  // Ambient `using` / `given` over concrete multi-bucket RowCache
+  given cache : @row.RowCacheStore[#(
+    users : @lru.Bucket[String, User],
+    glyphs : @lru.Bucket[String, Glyph],
+    shaders : @lru.Bucket[String, Shader],
+  )] = rc
+  assert_eq(load_user_in_scope("u1"), Some(u1_big))
+
+  @row.row_compact[#(users : User, glyphs : Glyph, shaders : Shader)](rc)
+  @row.row_clear[#(users : User, glyphs : Glyph, shaders : Shader)](rc)
+  assert_eq(rc.budget.total_bytes(), 0L)
+}
+
+///|
+test "lru/row: heterogeneous (K, V) buckets, FromStruct schema, row_put_measured, and 5,000-step stress test" {
+  let hrc = @row.new_row_cache_with_caps[#(
+    users : (Int32, User),
+    glyphs : (UInt32, Glyph),
+    shaders : Shader,
+  )](64L, #(users = 2, glyphs = 4, shaders = 2))
+  let u : User = { id: 42, name: "linus", active: true, }
+  let g : Glyph = {
+    codepoint: 'X',
+    width: 8,
+    height: 8,
+    bitmap: b"\xFF\xEE\xDD\xCC",
+  }
+  let s : Shader = { stage: "comp", spirv: b"\x01\x02", workgroup: 128, }
+
+  assert_eq(
+    @row.row_put_measured[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "users"](hrc, 42, u),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put_measured[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "glyphs"](hrc, 0x58U, g),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put_measured[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "shaders"](hrc, "blur", s),
+    @lru.Inserted,
+  )
+  assert_eq(hrc.budget.total_bytes(), 45L)
+  assert_eq(
+    @row.row_get[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "users"](hrc, 42),
+    Some(u),
+  )
+
+  // Per-bucket capacity eviction (users cap = 2) keeps coord.total_bytes exact
+  let u2 : User = { id: 2, name: "a", active: false, }
+  let u3 : User = { id: 3, name: "b", active: false, }
+  assert_eq(
+    @row.row_put[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "users"](hrc, 2, u2, 10L),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put[#(
+      users : (Int32, User),
+      glyphs : (UInt32, Glyph),
+      shaders : Shader,
+    ), "users"](hrc, 3, u3, 10L),
+    @lru.Inserted,
+  )
+  let hsum = @row.row_summary[#(
+    users : (Int32, User),
+    glyphs : (UInt32, Glyph),
+    shaders : Shader,
+  )](hrc)
+  assert_eq(hsum.bytes, hrc.budget.total_bytes())
+  assert_true(hrc.budget.total_bytes() <= 64L)
+
+  // Construct RowCache directly from pub(all) struct schema via FromStruct[T]
+  let src = @row.new_struct_row_cache[RenderCacheSchema](256L, 4)
+  assert_eq(
+    @row.row_put_measured[FromStruct[RenderCacheSchema], "users"](src, "k", u),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_get[FromStruct[RenderCacheSchema], "users"](src, "k"),
+    Some(u),
+  )
+  assert_eq(src.budget.total_bytes(), 15L)
+
+  // Error-polymorphic row_get_or_compute
+  let computed = @row.row_get_or_compute[FromStruct[RenderCacheSchema], "shaders"](
+    src,
+    "main",
+    k => {
+      if k == "bad" {
+        raise NotFound(k)
+      }
+      (s, 20L)
+    },
+  )
+  assert_eq(computed, s)
+  assert_eq(src.budget.total_bytes(), 35L)
+
+  // 5,000-step randomized cross-bucket budget invariant stress test
+  let stress = @row.new_row_cache_with_caps[#(
+    a : (Int32, Int32),
+    b : (Int32, String),
+    c : (Int32, Bytes),
+  )](200L, #(a = 8, b = 8, c = 8))
+  let mut rng : UInt64 = 0x5EED_CAFE_1234_5678UL
+  for step in 0..<5_000 {
+    rng = rng ^ (rng << 13)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ (rng << 17)
+    let bucket_sel = (rng % 3UL).to_int()
+    let key = ((rng >> 8) % 16UL).to_int()
+    let op = ((rng >> 16) % 10UL).to_int()
+    let bytes = (((rng >> 24) % 50UL).to_int() - 4).to_int64()
+    if op < 4 {
+      if bucket_sel == 0 {
+        let _ = @row.row_put[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "a"](stress, key, step, bytes)
+      } else if bucket_sel == 1 {
+        let _ = @row.row_put[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "b"](stress, key, "v", bytes)
+      } else {
+        let _ = @row.row_put[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "c"](stress, key, b"\x01", bytes)
+      }
+    } else if op < 7 {
+      if bucket_sel == 0 {
+        let _ = @row.row_get[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "a"](stress, key)
+      } else if bucket_sel == 1 {
+        let _ = @row.row_get[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "b"](stress, key)
+      } else {
+        let _ = @row.row_get[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "c"](stress, key)
+      }
+    } else if op < 9 {
+      if bucket_sel == 0 {
+        let _ = @row.row_remove[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "a"](stress, key)
+      } else if bucket_sel == 1 {
+        let _ = @row.row_remove[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "b"](stress, key)
+      } else {
+        let _ = @row.row_remove[#(
+          a : (Int32, Int32),
+          b : (Int32, String),
+          c : (Int32, Bytes),
+        ), "c"](stress, key)
+      }
+    } else {
+      let new_max = (40 + ((rng >> 32) % 240UL).to_int()).to_int64()
+      let _ = @row.row_resize[#(
+        a : (Int32, Int32),
+        b : (Int32, String),
+        c : (Int32, Bytes),
+      )](stress, new_max)
+    }
+    if step % 25 == 0 {
+      let ssum = @row.row_summary[#(
+        a : (Int32, Int32),
+        b : (Int32, String),
+        c : (Int32, Bytes),
+      )](stress)
+      assert_eq(ssum.bytes, stress.budget.total_bytes())
+      assert_true(stress.budget.total_bytes() >= 0L)
+      assert_true(stress.budget.total_bytes() <= stress.budget.max_bytes())
+    }
+  }
+  let final_sum = @row.row_summary[#(
+    a : (Int32, Int32),
+    b : (Int32, String),
+    c : (Int32, Bytes),
+  )](stress)
+  assert_eq(final_sum.bytes, stress.budget.total_bytes())
+  assert_true(stress.budget.cross_evictions() > 0UL)
+}
+
+///|
+test "lru/row: complete coverage of weighers, measure_tuple, Lru[Int32, _] HKT, row utilities, and empty schema" {
+  // KeyedBytesWeigher: overhead(4) + key("ab"=4) + value(b"\x01\x02\x03"=3) = 11
+  let kbc : @lru.Lru[String, Bytes] = @lru.Lru::new(4, max_bytes=32L)
+  let kbw : @lru.KeyedBytesWeigher = { overhead: 4L, }
+  assert_eq(@row.put_weighted(kbc, "ab", b"\x01\x02\x03", kbw), @lru.Inserted)
+  assert_eq(kbc.entry_bytes("ab"), Some(11L))
+  let kb_val = @row.get_or_compute(kbc, "cd", kbw, fn(_) { b"\xFF" })
+  assert_eq(kb_val, b"\xFF")
+  assert_eq(kbc.entry_bytes("cd"), Some(9L))
+
+  // StringWeigher: overhead(2) + value("hello"=10) = 12
+  let sc : @lru.Lru[String, String] = @lru.Lru::new(4, max_bytes=32L)
+  let sw : @lru.StringWeigher[String] = @lru.StringWeigher::new(overhead=2L)
+  assert_eq(@row.put_weighted(sc, "k", "hello", sw), @lru.Inserted)
+  assert_eq(sc.entry_bytes("k"), Some(12L))
+
+  // MeasurableWeigher: overhead(4) + Int64(8) = 12
+  let mc : @lru.Lru[String, Int64] = @lru.Lru::new(4, max_bytes=32L)
+  let mw : @lru.MeasurableWeigher[String, Int64] = @lru.MeasurableWeigher::new(
+    overhead=4L,
+  )
+  assert_eq(@row.put_weighted(mc, "n", 99L, mw), @lru.Inserted)
+  assert_eq(mc.entry_bytes("n"), Some(12L))
+
+  // Positional measure_tuple: Int32(4) + String("hi"=4) + Bytes(2) + Bool(1) = 11
+  let tup_bytes = @row.measure_tuple((7, "hi", b"\x01\x02", true))
+  assert_eq(tup_bytes, 11L)
+
+  // Rank-1 HKT CacheTransform for Lru[Int32, _]
+  let ilru : @lru.Lru[Int32, Int32] = @lru.Lru::new(4, max_bytes=32L)
+  assert_eq(ilru.put(1, 10, bytes=4L), @lru.Inserted)
+  assert_eq(ilru.put(2, 20, bytes=8L), @lru.Inserted)
+  assert_eq(ilru.get(1), Some(10))
+  let to_str : (Int32) -> String = fn(v) { "i=\{v}" }
+  let ilru2 : @lru.Lru[Int32, String] = @row.transform_cached[@lru.Lru[Int32, _], Int32, String](
+    ilru,
+    to_str,
+  )
+  assert_eq(ilru2.iter_mru().to_array(), [(1, "i=10"), (2, "i=20")])
+  assert_eq(ilru2.entry_bytes(1), Some(4L))
+  assert_eq(ilru2.entry_bytes(2), Some(8L))
+
+  // row_bucket, row_get_all (partial hit), row_evict_one_oldest, row_reset_stats
+  let rc = @row.new_row_cache[#(a : Int32, b : String)](64L, 4)
+  assert_eq(
+    @row.row_put[#(a : Int32, b : String), "a"](rc, "k1", 100, 10L),
+    @lru.Inserted,
+  )
+  assert_eq(
+    @row.row_put[#(a : Int32, b : String), "b"](rc, "k2", "two", 20L),
+    @lru.Inserted,
+  )
+  let b_a = @row.row_bucket[#(a : Int32, b : String), "a"](rc)
+  assert_eq(b_a.length(), 1)
+  assert_eq(b_a.peek("k1"), Some(100))
+
+  let partial = @row.row_get_all[#(a : Int32, b : String)](
+    rc,
+    #(a = "k1", b = "missing"),
+  )
+  assert_eq(partial.a, Some(100))
+  assert_eq(partial.b, None)
+
+  // Now "k2" (inserted before "k1" was touched by row_get_all) is globally oldest
+  assert_true(@row.row_evict_one_oldest[#(a : Int32, b : String)](rc))
+  assert_eq(@row.row_peek[#(a : Int32, b : String), "b"](rc, "k2"), None)
+  assert_eq(@row.row_peek[#(a : Int32, b : String), "a"](rc, "k1"), Some(100))
+  assert_eq(rc.budget.cross_evictions(), 1UL)
+  assert_true(@row.row_evict_one_oldest[#(a : Int32, b : String)](rc))
+  assert_true(!@row.row_evict_one_oldest[#(a : Int32, b : String)](rc))
+
+  @row.row_reset_stats[#(a : Int32, b : String)](rc)
+  let reset_sum = @row.row_summary[#(a : Int32, b : String)](rc)
+  assert_eq(reset_sum.hits, 0UL)
+  assert_eq(reset_sum.misses, 0UL)
+  assert_eq(reset_sum.cross_evictions, 0UL)
+
+  // Empty #() RowCache schema edge case
+  let empty_rc = @row.new_row_cache[#()](64L, 4)
+  assert_eq(@row.row_bucket_names[#()](), [])
+  assert_true(!@row.row_evict_one_oldest[#()](empty_rc))
+  let empty_sum = @row.row_summary[#()](empty_rc)
+  assert_eq(empty_sum.bucket_count, 0)
+  assert_eq(empty_sum.entries, 0)
+  assert_eq(empty_sum.bytes, 0L)
+  assert_eq(@row.row_resize[#()](empty_rc, 32L), 0)
+  assert_eq(@row.row_get_all_present[#()](empty_rc, #()), Some(#()))
+  let _ = @row.row_stats[#()](empty_rc)
+  let _ = @row.row_get_all[#()](empty_rc, #())
+  @row.row_compact[#()](empty_rc)
+  @row.row_clear[#()](empty_rc)
+  @row.row_reset_stats[#()](empty_rc)
+}

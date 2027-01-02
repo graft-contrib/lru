@@ -1,0 +1,895 @@
+///|
+/// Associated-type eviction engine (`Evictor` with `type EntryMeta; type Cost`)
+/// and opaque `EvictingCache[K, V, Meta]` supporting `LruEvictor`,
+/// `LfuEvictor`, `DecayingLfuEvictor`, `TtlEvictor`, and custom downstream
+/// evictors.
+///
+/// `EvictingCache` maintains its own internal monotonic `seq : UInt64` for
+/// access ordering while reading the ambient `using (clock : @lru.LogicalClock)`
+/// read-only via `clock.now()` for TTL checks — lookups and inserts never
+/// mutate the caller's clock. Policy operations are bound once at construction
+/// (`evicting_new`), eliminating per-call closure allocations and keeping call
+/// sites thin.
+
+///|
+const EVICT_U64_MAX : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
+
+///|
+fn saturating_add_u64(a : UInt64, b : UInt64) -> UInt64 {
+  if b > EVICT_U64_MAX - a {
+    EVICT_U64_MAX
+  } else {
+    a + b
+  }
+}
+
+///|
+/// Associated-type contract defining per-entry eviction metadata (`EntryMeta`)
+/// and comparable eviction cost (`Cost`).
+///
+/// - `seq` is the cache's internal monotonic operation sequence number.
+/// - `now` is the read-only ambient `clock.now()` epoch for TTL policies.
+pub(open) trait Evictor {
+  type EntryMeta
+  type Cost
+  fn admit(
+    self : Self,
+    weight : Int64,
+    seq : UInt64,
+    now : UInt64,
+  ) -> Self::EntryMeta
+  fn on_hit(
+    self : Self,
+    meta : Self::EntryMeta,
+    seq : UInt64,
+    now : UInt64,
+  ) -> Self::EntryMeta
+  fn is_expired(self : Self, meta : Self::EntryMeta, now : UInt64) -> Bool
+  fn evict_cost(self : Self, meta : Self::EntryMeta, seq : UInt64) -> Self::Cost
+  fn prefers_evict(
+    self : Self,
+    candidate : Self::Cost,
+    incumbent : Self::Cost,
+  ) -> Bool
+}
+
+///|
+/// Least-Recently-Used evictor tracking each entry's latest internal access
+/// sequence number.
+#derive(Eq, Debug)
+pub(all) struct LruEvictor {}
+
+///|
+pub fn LruEvictor::admit(
+  _self : LruEvictor,
+  _weight : Int64,
+  seq : UInt64,
+  _now : UInt64,
+) -> UInt64 {
+  seq
+}
+
+///|
+pub fn LruEvictor::on_hit(
+  _self : LruEvictor,
+  _meta : UInt64,
+  seq : UInt64,
+  _now : UInt64,
+) -> UInt64 {
+  seq
+}
+
+///|
+pub fn LruEvictor::is_expired(
+  _self : LruEvictor,
+  _meta : UInt64,
+  _now : UInt64,
+) -> Bool {
+  false
+}
+
+///|
+pub fn LruEvictor::evict_cost(
+  _self : LruEvictor,
+  meta : UInt64,
+  _seq : UInt64,
+) -> UInt64 {
+  meta
+}
+
+///|
+pub fn LruEvictor::prefers_evict(
+  _self : LruEvictor,
+  candidate : UInt64,
+  incumbent : UInt64,
+) -> Bool {
+  candidate < incumbent
+}
+
+///|
+pub impl Evictor for LruEvictor {
+  type EntryMeta = UInt64
+  type Cost = UInt64
+  fn admit(
+    self : LruEvictor,
+    weight : Int64,
+    seq : UInt64,
+    now : UInt64,
+  ) -> UInt64 {
+    LruEvictor::admit(self, weight, seq, now)
+  }
+  fn on_hit(
+    self : LruEvictor,
+    meta : UInt64,
+    seq : UInt64,
+    now : UInt64,
+  ) -> UInt64 {
+    LruEvictor::on_hit(self, meta, seq, now)
+  }
+  fn is_expired(self : LruEvictor, meta : UInt64, now : UInt64) -> Bool {
+    LruEvictor::is_expired(self, meta, now)
+  }
+  fn evict_cost(self : LruEvictor, meta : UInt64, seq : UInt64) -> UInt64 {
+    LruEvictor::evict_cost(self, meta, seq)
+  }
+  fn prefers_evict(
+    self : LruEvictor,
+    candidate : UInt64,
+    incumbent : UInt64,
+  ) -> Bool {
+    LruEvictor::prefers_evict(self, candidate, incumbent)
+  }
+}
+
+///|
+/// Per-entry metadata for `LfuEvictor` (`#(freq, seq)`).
+pub type LfuMeta = #(freq : UInt64, seq : UInt64)
+
+///|
+/// Least-Frequently-Used evictor tracking `#(freq, seq)` per entry, evicting
+/// the lowest-frequency entry and breaking ties by oldest access sequence.
+#derive(Eq, Debug)
+pub(all) struct LfuEvictor {}
+
+///|
+pub fn LfuEvictor::admit(
+  _self : LfuEvictor,
+  _weight : Int64,
+  seq : UInt64,
+  _now : UInt64,
+) -> #(freq : UInt64, seq : UInt64) {
+  #(freq = 1UL, seq~)
+}
+
+///|
+pub fn LfuEvictor::on_hit(
+  _self : LfuEvictor,
+  meta : #(freq : UInt64, seq : UInt64),
+  seq : UInt64,
+  _now : UInt64,
+) -> #(freq : UInt64, seq : UInt64) {
+  #(freq = saturating_add_u64(meta.freq, 1UL), seq~)
+}
+
+///|
+pub fn LfuEvictor::is_expired(
+  _self : LfuEvictor,
+  _meta : #(freq : UInt64, seq : UInt64),
+  _now : UInt64,
+) -> Bool {
+  false
+}
+
+///|
+pub fn LfuEvictor::evict_cost(
+  _self : LfuEvictor,
+  meta : #(freq : UInt64, seq : UInt64),
+  _seq : UInt64,
+) -> #(freq : UInt64, seq : UInt64) {
+  meta
+}
+
+///|
+pub fn LfuEvictor::prefers_evict(
+  _self : LfuEvictor,
+  candidate : #(freq : UInt64, seq : UInt64),
+  incumbent : #(freq : UInt64, seq : UInt64),
+) -> Bool {
+  candidate.freq < incumbent.freq ||
+  (candidate.freq == incumbent.freq && candidate.seq < incumbent.seq)
+}
+
+///|
+pub impl Evictor for LfuEvictor {
+  type EntryMeta = #(freq : UInt64, seq : UInt64)
+  type Cost = #(freq : UInt64, seq : UInt64)
+  fn admit(self : LfuEvictor, weight : Int64, seq : UInt64, now : UInt64) -> #(
+    freq : UInt64,
+    seq : UInt64,
+  ) {
+    LfuEvictor::admit(self, weight, seq, now)
+  }
+  fn on_hit(
+    self : LfuEvictor,
+    meta : #(freq : UInt64, seq : UInt64),
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(freq : UInt64, seq : UInt64) {
+    LfuEvictor::on_hit(self, meta, seq, now)
+  }
+  fn is_expired(
+    self : LfuEvictor,
+    meta : #(freq : UInt64, seq : UInt64),
+    now : UInt64,
+  ) -> Bool {
+    LfuEvictor::is_expired(self, meta, now)
+  }
+  fn evict_cost(
+    self : LfuEvictor,
+    meta : #(freq : UInt64, seq : UInt64),
+    seq : UInt64,
+  ) -> #(freq : UInt64, seq : UInt64) {
+    LfuEvictor::evict_cost(self, meta, seq)
+  }
+  fn prefers_evict(
+    self : LfuEvictor,
+    candidate : #(freq : UInt64, seq : UInt64),
+    incumbent : #(freq : UInt64, seq : UInt64),
+  ) -> Bool {
+    LfuEvictor::prefers_evict(self, candidate, incumbent)
+  }
+}
+
+///|
+/// Per-entry metadata for `DecayingLfuEvictor`.
+pub type DecayingLfuMeta = #(freq : UInt64, last_seq : UInt64)
+
+///|
+/// Comparable eviction cost for `DecayingLfuEvictor`.
+pub type DecayingLfuCost = #(eff_freq : UInt64, last_seq : UInt64)
+
+///|
+/// Bounded exponentially-decaying LFU evictor.
+///
+/// Frequency is capped at `max_freq` (`>= 1`) and halved once per `half_life`
+/// (`>= 1`) cache operations since an entry's last hit (`eff_freq = freq >>
+/// ((seq - last_seq) / half_life)`). Hot keys resist short one-hit scan bursts,
+/// while stale high-frequency keys decay to `0` and are guaranteed to be
+/// evicted — no key can ever become immortal.
+#derive(Eq, Debug)
+struct DecayingLfuEvictor {
+  max_freq : UInt64
+  half_life : UInt64
+}
+
+///|
+pub fn DecayingLfuEvictor::new(
+  max_freq~ : UInt64 = 8UL,
+  half_life~ : UInt64 = 4UL,
+) -> DecayingLfuEvictor {
+  {
+    max_freq: if max_freq < 1UL { 1UL } else { max_freq },
+    half_life: if half_life < 1UL { 1UL } else { half_life },
+  }
+}
+
+///|
+pub fn DecayingLfuEvictor::max_freq(self : DecayingLfuEvictor) -> UInt64 {
+  self.max_freq
+}
+
+///|
+pub fn DecayingLfuEvictor::half_life(self : DecayingLfuEvictor) -> UInt64 {
+  self.half_life
+}
+
+///|
+fn DecayingLfuEvictor::decayed_freq(
+  self : DecayingLfuEvictor,
+  meta : #(freq : UInt64, last_seq : UInt64),
+  seq : UInt64,
+) -> UInt64 {
+  if seq <= meta.last_seq {
+    meta.freq
+  } else {
+    let shifts = (seq - meta.last_seq) / self.half_life
+    if shifts >= 64UL {
+      0UL
+    } else {
+      meta.freq >> shifts.to_int()
+    }
+  }
+}
+
+///|
+pub fn DecayingLfuEvictor::admit(
+  _self : DecayingLfuEvictor,
+  _weight : Int64,
+  seq : UInt64,
+  _now : UInt64,
+) -> #(freq : UInt64, last_seq : UInt64) {
+  #(freq = 1UL, last_seq = seq)
+}
+
+///|
+pub fn DecayingLfuEvictor::on_hit(
+  self : DecayingLfuEvictor,
+  meta : #(freq : UInt64, last_seq : UInt64),
+  seq : UInt64,
+  _now : UInt64,
+) -> #(freq : UInt64, last_seq : UInt64) {
+  let eff = self.decayed_freq(meta, seq)
+  let next_freq = if eff < self.max_freq {
+    saturating_add_u64(eff, 1UL)
+  } else {
+    self.max_freq
+  }
+  #(freq = next_freq, last_seq = seq)
+}
+
+///|
+pub fn DecayingLfuEvictor::is_expired(
+  _self : DecayingLfuEvictor,
+  _meta : #(freq : UInt64, last_seq : UInt64),
+  _now : UInt64,
+) -> Bool {
+  false
+}
+
+///|
+pub fn DecayingLfuEvictor::evict_cost(
+  self : DecayingLfuEvictor,
+  meta : #(freq : UInt64, last_seq : UInt64),
+  seq : UInt64,
+) -> #(eff_freq : UInt64, last_seq : UInt64) {
+  #(eff_freq = self.decayed_freq(meta, seq), last_seq = meta.last_seq)
+}
+
+///|
+pub fn DecayingLfuEvictor::prefers_evict(
+  _self : DecayingLfuEvictor,
+  candidate : #(eff_freq : UInt64, last_seq : UInt64),
+  incumbent : #(eff_freq : UInt64, last_seq : UInt64),
+) -> Bool {
+  candidate.eff_freq < incumbent.eff_freq ||
+  (candidate.eff_freq == incumbent.eff_freq &&
+    candidate.last_seq < incumbent.last_seq)
+}
+
+///|
+pub impl Evictor for DecayingLfuEvictor {
+  type EntryMeta = #(freq : UInt64, last_seq : UInt64)
+  type Cost = #(eff_freq : UInt64, last_seq : UInt64)
+  fn admit(
+    self : DecayingLfuEvictor,
+    weight : Int64,
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(freq : UInt64, last_seq : UInt64) {
+    DecayingLfuEvictor::admit(self, weight, seq, now)
+  }
+  fn on_hit(
+    self : DecayingLfuEvictor,
+    meta : #(freq : UInt64, last_seq : UInt64),
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(freq : UInt64, last_seq : UInt64) {
+    DecayingLfuEvictor::on_hit(self, meta, seq, now)
+  }
+  fn is_expired(
+    self : DecayingLfuEvictor,
+    meta : #(freq : UInt64, last_seq : UInt64),
+    now : UInt64,
+  ) -> Bool {
+    DecayingLfuEvictor::is_expired(self, meta, now)
+  }
+  fn evict_cost(
+    self : DecayingLfuEvictor,
+    meta : #(freq : UInt64, last_seq : UInt64),
+    seq : UInt64,
+  ) -> #(eff_freq : UInt64, last_seq : UInt64) {
+    DecayingLfuEvictor::evict_cost(self, meta, seq)
+  }
+  fn prefers_evict(
+    self : DecayingLfuEvictor,
+    candidate : #(eff_freq : UInt64, last_seq : UInt64),
+    incumbent : #(eff_freq : UInt64, last_seq : UInt64),
+  ) -> Bool {
+    DecayingLfuEvictor::prefers_evict(self, candidate, incumbent)
+  }
+}
+
+///|
+/// Per-entry metadata for `TtlEvictor`.
+pub type TtlMeta = #(expires_at : UInt64, last_seq : UInt64, weight : Int64)
+
+///|
+/// Comparable eviction cost for `TtlEvictor`.
+pub type TtlCost = #(expires_at : UInt64, last_seq : UInt64)
+
+///|
+/// Time-to-live evictor expiring entries once
+/// `clock.now() >= saturating_add(inserted_at, ttl)` and breaking capacity
+/// evictions by earliest expiration then oldest access sequence.
+#derive(Eq, Debug)
+pub(all) struct TtlEvictor {
+  ttl : UInt64
+}
+
+///|
+pub fn TtlEvictor::new(ttl : UInt64) -> TtlEvictor {
+  { ttl, }
+}
+
+///|
+pub fn TtlEvictor::admit(
+  self : TtlEvictor,
+  weight : Int64,
+  seq : UInt64,
+  now : UInt64,
+) -> #(expires_at : UInt64, last_seq : UInt64, weight : Int64) {
+  #(expires_at = saturating_add_u64(now, self.ttl), last_seq = seq, weight~)
+}
+
+///|
+pub fn TtlEvictor::on_hit(
+  _self : TtlEvictor,
+  meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+  seq : UInt64,
+  _now : UInt64,
+) -> #(expires_at : UInt64, last_seq : UInt64, weight : Int64) {
+  #(..meta, last_seq = seq)
+}
+
+///|
+pub fn TtlEvictor::is_expired(
+  _self : TtlEvictor,
+  meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+  now : UInt64,
+) -> Bool {
+  now >= meta.expires_at
+}
+
+///|
+pub fn TtlEvictor::evict_cost(
+  _self : TtlEvictor,
+  meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+  _seq : UInt64,
+) -> #(expires_at : UInt64, last_seq : UInt64) {
+  #(expires_at = meta.expires_at, last_seq = meta.last_seq)
+}
+
+///|
+pub fn TtlEvictor::prefers_evict(
+  _self : TtlEvictor,
+  candidate : #(expires_at : UInt64, last_seq : UInt64),
+  incumbent : #(expires_at : UInt64, last_seq : UInt64),
+) -> Bool {
+  candidate.expires_at < incumbent.expires_at ||
+  (candidate.expires_at == incumbent.expires_at &&
+    candidate.last_seq < incumbent.last_seq)
+}
+
+///|
+pub impl Evictor for TtlEvictor {
+  type EntryMeta = #(expires_at : UInt64, last_seq : UInt64, weight : Int64)
+  type Cost = #(expires_at : UInt64, last_seq : UInt64)
+  fn admit(self : TtlEvictor, weight : Int64, seq : UInt64, now : UInt64) -> #(
+    expires_at : UInt64,
+    last_seq : UInt64,
+    weight : Int64,
+  ) {
+    TtlEvictor::admit(self, weight, seq, now)
+  }
+  fn on_hit(
+    self : TtlEvictor,
+    meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+    seq : UInt64,
+    now : UInt64,
+  ) -> #(expires_at : UInt64, last_seq : UInt64, weight : Int64) {
+    TtlEvictor::on_hit(self, meta, seq, now)
+  }
+  fn is_expired(
+    self : TtlEvictor,
+    meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+    now : UInt64,
+  ) -> Bool {
+    TtlEvictor::is_expired(self, meta, now)
+  }
+  fn evict_cost(
+    self : TtlEvictor,
+    meta : #(expires_at : UInt64, last_seq : UInt64, weight : Int64),
+    seq : UInt64,
+  ) -> #(expires_at : UInt64, last_seq : UInt64) {
+    TtlEvictor::evict_cost(self, meta, seq)
+  }
+  fn prefers_evict(
+    self : TtlEvictor,
+    candidate : #(expires_at : UInt64, last_seq : UInt64),
+    incumbent : #(expires_at : UInt64, last_seq : UInt64),
+  ) -> Bool {
+    TtlEvictor::prefers_evict(self, candidate, incumbent)
+  }
+}
+
+///|
+priv struct EvictSlot[K, V, Meta] {
+  key : K
+  mut value : V
+  mut bytes : Int64
+  mut meta : Meta
+}
+
+///|
+/// Opaque bounded cache parameterized directly by an evictor's associated
+/// `EntryMeta` type. Binds policy operations once at construction time
+/// (`evicting_new`), keeps its own internal monotonic access sequence (`seq`),
+/// and reads ambient `LogicalClock` strictly read-only (`clock.now()`).
+struct EvictingCache[K, V, Meta] {
+  index : Map[K, Int32]
+  mut slots : Array[EvictSlot[K, V, Meta]?]
+  free : Array[Int32]
+  mut active_len : Int32
+  max_entries : Int32
+  max_bytes : Int64
+  mut cur_bytes : Int64
+  mut seq : UInt64
+  mut hits : UInt64
+  mut misses : UInt64
+  mut evictions : UInt64
+  mut evicted_bytes : UInt64
+  admit_fn : (Int64, UInt64, UInt64) -> Meta
+  on_hit_fn : (Meta, UInt64, UInt64) -> Meta
+  is_expired_fn : (Meta, UInt64) -> Bool
+  prefers_evict_meta_fn : (Meta, Meta, UInt64) -> Bool
+}
+
+///|
+#doc(hidden)
+pub fn[K : Eq + Hash, V, Meta] EvictingCache::make_bound(
+  max_entries : Int32,
+  max_bytes : Int64,
+  admit_fn : (Int64, UInt64, UInt64) -> Meta,
+  on_hit_fn : (Meta, UInt64, UInt64) -> Meta,
+  is_expired_fn : (Meta, UInt64) -> Bool,
+  prefers_evict_meta_fn : (Meta, Meta, UInt64) -> Bool,
+) -> EvictingCache[K, V, Meta] {
+  {
+    index: Map([]),
+    slots: [],
+    free: [],
+    active_len: 0,
+    max_entries: if max_entries < 0 { 0 } else { max_entries },
+    max_bytes: if max_bytes < 0L { 0L } else { max_bytes },
+    cur_bytes: 0L,
+    seq: 0UL,
+    hits: 0UL,
+    misses: 0UL,
+    evictions: 0UL,
+    evicted_bytes: 0UL,
+    admit_fn,
+    on_hit_fn,
+    is_expired_fn,
+    prefers_evict_meta_fn,
+  }
+}
+
+///|
+fn[K, V, Meta] EvictingCache::next_seq(
+  self : EvictingCache[K, V, Meta],
+) -> UInt64 {
+  self.seq = saturating_add_u64(self.seq, 1UL)
+  self.seq
+}
+
+///|
+fn[K : Eq + Hash, V, Meta] EvictingCache::drop_slot(
+  self : EvictingCache[K, V, Meta],
+  idx : Int32,
+  count_eviction : Bool,
+) -> Unit {
+  match self.slots[idx] {
+    Some(slot) => {
+      let _ = self.index.remove(slot.key)
+      self.slots[idx] = None
+      self.free.push(idx)
+      self.active_len -= 1
+      if slot.bytes >= self.cur_bytes {
+        self.cur_bytes = 0L
+      } else {
+        self.cur_bytes -= slot.bytes
+      }
+      if count_eviction {
+        self.evictions += 1UL
+        self.evicted_bytes += slot.bytes.reinterpret_as_uint64()
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn[K : Eq + Hash, V, Meta] EvictingCache::reclaim_expired_except(
+  self : EvictingCache[K, V, Meta],
+  skip_idx : Int32,
+  now : UInt64,
+) -> Int32 {
+  let mut reclaimed : Int32 = 0
+  for i in 0..<self.slots.length() {
+    if i != skip_idx &&
+      self.slots[i] is Some(s) &&
+      (self.is_expired_fn)(s.meta, now) {
+      self.drop_slot(i, false)
+      reclaimed += 1
+    }
+  }
+  reclaimed
+}
+
+///|
+fn[K : Eq + Hash, V, Meta] EvictingCache::evict_one_live(
+  self : EvictingCache[K, V, Meta],
+  skip_idx : Int32,
+  seq : UInt64,
+) -> Bool {
+  let mut victim_idx : Int32 = -1
+  let mut victim_meta : Meta? = None
+  for i in 0..<self.slots.length() {
+    if i != skip_idx && self.slots[i] is Some(s) {
+      match victim_meta {
+        None => {
+          victim_idx = i
+          victim_meta = Some(s.meta)
+        }
+        Some(incumbent) =>
+          if (self.prefers_evict_meta_fn)(s.meta, incumbent, seq) {
+            victim_idx = i
+            victim_meta = Some(s.meta)
+          }
+      }
+    }
+  }
+  if victim_idx < 0 {
+    false
+  } else {
+    self.drop_slot(victim_idx, true)
+    true
+  }
+}
+
+///|
+/// Creates a bounded `EvictingCache[K, V, E::EntryMeta]` binding `evictor`'s
+/// policy operations once at construction time.
+#graft.monomorph
+pub fn[E : Evictor, K : Eq + Hash, V] evicting_new(
+  evictor : E,
+  max_entries : Int32,
+  max_bytes : Int64,
+) -> EvictingCache[K, V, E::EntryMeta] {
+  let ev = evictor
+  EvictingCache::make_bound(
+    max_entries,
+    max_bytes,
+    fn(w, seq, now) { ev.admit(w, seq, now) },
+    fn(m, seq, now) { ev.on_hit(m, seq, now) },
+    fn(m, now) { ev.is_expired(m, now) },
+    fn(cand, inc, seq) {
+      ev.prefers_evict(ev.evict_cost(cand, seq), ev.evict_cost(inc, seq))
+    },
+  )
+}
+
+///|
+/// Purges all entries currently reported expired at `clock.now()` (without
+/// mutating `clock` or incrementing capacity eviction counters), returning the
+/// count of purged entries.
+pub fn[K : Eq + Hash, V, Meta] evicting_purge_expired(
+  cache : EvictingCache[K, V, Meta],
+) using (clock : @lru.LogicalClock) -> Int32 {
+  cache.reclaim_expired_except(-1, clock.now())
+}
+
+///|
+/// Inserts or replaces `key -> value` consuming `bytes` under the cache's
+/// bound evictor and read-only ambient `using (clock : @lru.LogicalClock)`.
+///
+/// - Never mutates `clock`.
+/// - Replacing an already-expired key returns `@lru.Inserted` (not
+///   `@lru.Replaced(stale)`).
+/// - Expired entries reclaimed to satisfy capacity/byte budgets are not counted
+///   as live capacity evictions (`evictions` counts live evictions only).
+pub fn[K : Eq + Hash, V, Meta] evicting_put(
+  cache : EvictingCache[K, V, Meta],
+  key : K,
+  value : V,
+  bytes : Int64,
+) using (clock : @lru.LogicalClock) -> @lru.PutOutcome[V] {
+  if cache.max_entries <= 0 || bytes < 0L || bytes > cache.max_bytes {
+    return @lru.Rejected
+  }
+  let now = clock.now()
+  let seq = cache.next_seq()
+  if cache.index.get(key) is Some(idx) {
+    let slot = cache.slots[idx].unwrap()
+    if (cache.is_expired_fn)(slot.meta, now) {
+      cache.drop_slot(idx, false)
+    } else {
+      let old = slot.value
+      if slot.bytes >= cache.cur_bytes {
+        cache.cur_bytes = 0L
+      } else {
+        cache.cur_bytes -= slot.bytes
+      }
+      slot.value = value
+      slot.bytes = 0L
+      if bytes > cache.max_bytes - cache.cur_bytes && cache.active_len > 1 {
+        let _ = cache.reclaim_expired_except(idx, now)
+      }
+      while bytes > cache.max_bytes - cache.cur_bytes && cache.active_len > 1 {
+        if !cache.evict_one_live(idx, seq) {
+          break
+        }
+      }
+      slot.bytes = bytes
+      slot.meta = (cache.admit_fn)(bytes, seq, now)
+      cache.cur_bytes += bytes
+      return @lru.Replaced(old)
+    }
+  }
+  if (cache.active_len >= cache.max_entries ||
+    bytes > cache.max_bytes - cache.cur_bytes) &&
+    cache.active_len > 0 {
+    let _ = cache.reclaim_expired_except(-1, now)
+  }
+  while (cache.active_len >= cache.max_entries ||
+    bytes > cache.max_bytes - cache.cur_bytes) &&
+    cache.active_len > 0 {
+    if !cache.evict_one_live(-1, seq) {
+      break
+    }
+  }
+  let meta = (cache.admit_fn)(bytes, seq, now)
+  let slot : EvictSlot[K, V, Meta] = { key, value, bytes, meta, }
+  let idx = match cache.free.pop() {
+    Some(free_idx) => {
+      cache.slots[free_idx] = Some(slot)
+      free_idx
+    }
+    None => {
+      let new_idx = cache.slots.length()
+      cache.slots.push(Some(slot))
+      new_idx
+    }
+  }
+  cache.index[key] = idx
+  cache.active_len += 1
+  cache.cur_bytes += bytes
+  @lru.Inserted
+}
+
+///|
+/// Looks up `key` under the cache's bound evictor and read-only ambient
+/// `using (clock : @lru.LogicalClock)`.
+///
+/// Never mutates `clock`: advances only the cache's internal monotonic sequence
+/// on hit, drops expired entries automatically (recording a miss, not a
+/// capacity eviction), and updates entry metadata via `evictor.on_hit`.
+pub fn[K : Eq + Hash, V, Meta] evicting_get(
+  cache : EvictingCache[K, V, Meta],
+  key : K,
+) using (clock : @lru.LogicalClock) -> V? {
+  let now = clock.now()
+  match cache.index.get(key) {
+    Some(idx) => {
+      let slot = cache.slots[idx].unwrap()
+      if (cache.is_expired_fn)(slot.meta, now) {
+        cache.drop_slot(idx, false)
+        cache.misses += 1UL
+        None
+      } else {
+        let seq = cache.next_seq()
+        slot.meta = (cache.on_hit_fn)(slot.meta, seq, now)
+        cache.hits += 1UL
+        Some(slot.value)
+      }
+    }
+    None => {
+      cache.misses += 1UL
+      None
+    }
+  }
+}
+
+///|
+/// Peeks `key` without modifying hit counters, sequence numbers, or `clock`,
+/// returning `None` if absent or already expired at `clock.now()`.
+pub fn[K : Eq + Hash, V, Meta] evicting_peek(
+  cache : EvictingCache[K, V, Meta],
+  key : K,
+) using (clock : @lru.LogicalClock) -> V? {
+  let now = clock.now()
+  match cache.index.get(key) {
+    Some(idx) => {
+      let slot = cache.slots[idx].unwrap()
+      if (cache.is_expired_fn)(slot.meta, now) {
+        None
+      } else {
+        Some(slot.value)
+      }
+    }
+    None => None
+  }
+}
+
+///|
+/// Removes `key` from `EvictingCache`, returning `true` if removed.
+pub fn[K : Eq + Hash, V, Meta] evicting_remove(
+  cache : EvictingCache[K, V, Meta],
+  key : K,
+) -> Bool {
+  match cache.index.get(key) {
+    Some(idx) => {
+      cache.drop_slot(idx, false)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Compacts vacant slots out of `EvictingCache`'s backing array and rebuilds
+/// the index so subsequent eviction scans traverse only live entries.
+pub fn[K : Eq + Hash, V, Meta] evicting_compact(
+  cache : EvictingCache[K, V, Meta],
+) -> Unit {
+  if cache.free.is_empty() {
+    return
+  }
+  let compact : Array[EvictSlot[K, V, Meta]?] = Array(capacity=cache.active_len)
+  cache.index.clear()
+  for slot_opt in cache.slots {
+    if slot_opt is Some(slot) {
+      let new_idx = compact.length()
+      compact.push(Some(slot))
+      cache.index[slot.key] = new_idx
+    }
+  }
+  cache.slots = compact
+  cache.free.clear()
+}
+
+///|
+/// Clears all entries from `EvictingCache` and releases backing slot storage.
+pub fn[K, V, Meta] evicting_clear(cache : EvictingCache[K, V, Meta]) -> Unit {
+  cache.index.clear()
+  cache.slots.clear()
+  cache.free.clear()
+  cache.active_len = 0
+  cache.cur_bytes = 0L
+}
+
+///|
+/// Returns the current backing slot array length (including vacant holes prior
+/// to `evicting_compact`).
+pub fn[K, V, Meta] evicting_capacity_slots(
+  cache : EvictingCache[K, V, Meta],
+) -> Int32 {
+  cache.slots.length()
+}
+
+///|
+/// Returns a point-in-time `@lru.Stats` snapshot for `EvictingCache`.
+pub fn[K, V, Meta] evicting_stats(
+  cache : EvictingCache[K, V, Meta],
+) -> @lru.Stats {
+  {
+    entries: cache.active_len,
+    bytes: cache.cur_bytes,
+    max_entries: cache.max_entries,
+    max_bytes: cache.max_bytes,
+    hits: cache.hits,
+    misses: cache.misses,
+    evictions: cache.evictions,
+    evicted_bytes: cache.evicted_bytes,
+  }
+}

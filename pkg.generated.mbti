@@ -1,0 +1,287 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/lru"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[K : Eq + Hash, V] open_bucket(Int32, Int64, BudgetCoord) -> Bucket[K, V]
+
+pub fn[K : Eq + Hash, V] ttl_get(Lru[K, TtlEntry[V]], K, LogicalClock) -> V?
+
+pub fn[K : Eq + Hash, V] ttl_purge_expired(Lru[K, TtlEntry[V]], LogicalClock) -> Int32
+
+pub fn[K : Eq + Hash, V] ttl_put(Lru[K, TtlEntry[V]], K, V, UInt64, Int64, LogicalClock) -> PutOutcome[V]
+
+pub fn warm_lru_bytes(Lru[String, Bytes], Array[(String, Bytes, Int64)]) -> Int32
+
+pub fn warm_lru_string(Lru[String, String], Array[(String, String, Int64)]) -> Int32
+
+pub fn warm_sieve_bytes(Sieve[String, Bytes], Array[(String, Bytes, Int64)]) -> Int32
+
+pub fn warm_sieve_string(Sieve[String, String], Array[(String, String, Int64)]) -> Int32
+
+// Errors
+
+// Types and methods
+type Bucket[K, V]
+pub fn[K, V] Bucket::bytes(Self[K, V]) -> Int64
+pub fn[K, V] Bucket::clear(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Bucket::compact(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Bucket::contains(Self[K, V], K) -> Bool
+pub fn[K : Eq + Hash, V] Bucket::entry_bytes(Self[K, V], K) -> Int64?
+pub fn[K : Eq + Hash, V] Bucket::get(Self[K, V], K) -> V?
+pub fn[K, V] Bucket::is_empty(Self[K, V]) -> Bool
+pub fn[K, V] Bucket::length(Self[K, V]) -> Int32
+pub fn[K, V] Bucket::max_bytes(Self[K, V]) -> Int64
+pub fn[K, V] Bucket::max_entries(Self[K, V]) -> Int32
+pub fn[K : Eq + Hash, V] Bucket::new(Int32, BudgetCoord, max_bytes? : Int64) -> Self[K, V]
+pub fn[K : Eq + Hash, V] Bucket::peek(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Bucket::pop(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Bucket::put(Self[K, V], K, V, bytes? : Int64) -> PutOutcome[V]
+pub fn[K : Eq + Hash, V] Bucket::remove(Self[K, V], K) -> Bool
+pub fn[K, V] Bucket::reset_stats(Self[K, V]) -> Unit
+pub fn[K, V] Bucket::stats(Self[K, V]) -> Stats
+
+type BudgetCoord
+pub fn BudgetCoord::cross_evicted_bytes(Self) -> UInt64
+pub fn BudgetCoord::cross_evictions(Self) -> UInt64
+pub fn BudgetCoord::evict_for(Self, Int64) -> Int32
+pub fn BudgetCoord::evict_one_oldest(Self) -> Bool
+pub fn BudgetCoord::max_bytes(Self) -> Int64
+pub fn BudgetCoord::new(Int64) -> Self
+pub fn BudgetCoord::remaining_bytes(Self) -> Int64
+pub fn BudgetCoord::reset_cross_stats(Self) -> Unit
+pub fn BudgetCoord::set_max_bytes(Self, Int64) -> Unit
+pub fn BudgetCoord::total_bytes(Self) -> Int64
+
+type BytesWeigher[K]
+pub fn[K] BytesWeigher::new(overhead? : Int64) -> Self[K]
+pub fn[K] BytesWeigher::weight(Self[K], K, Bytes) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub struct CompositeKey {
+  fingerprint : UInt64
+  payload : Bytes
+}
+pub impl Hash for CompositeKey
+
+type FixedWeigher[K, V]
+pub fn[K, V] FixedWeigher::new(Int64) -> Self[K, V]
+pub fn[K, V] FixedWeigher::weight(Self[K, V], K, V) -> Int64
+
+type KeyEncoder
+pub fn KeyEncoder::finish(Self) -> CompositeKey
+pub fn KeyEncoder::new() -> Self
+pub fn KeyEncoder::write_byte(Self, Byte) -> Unit
+pub fn KeyEncoder::write_label(Self, String) -> Unit
+pub fn KeyEncoder::write_u32(Self, UInt32) -> Unit
+pub fn KeyEncoder::write_u64(Self, UInt64) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) struct KeyedBytesWeigher {
+  overhead : Int64
+}
+pub fn KeyedBytesWeigher::weight(Self, String, Bytes) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub(all) struct KeyedStringWeigher {
+  overhead : Int64
+}
+pub fn KeyedStringWeigher::weight(Self, String, String) -> Int64
+
+pub(all) struct LogicalClock {
+  mut now : UInt64
+}
+pub fn LogicalClock::advance(Self, UInt64) -> UInt64
+pub fn LogicalClock::new(start? : UInt64) -> Self
+pub fn LogicalClock::now(Self) -> UInt64
+pub fn LogicalClock::tick(Self) -> UInt64
+
+type Lru[K, V]
+pub fn[K, V] Lru::any(Self[K, V], (K, V) -> Bool raise?) -> Bool raise?
+pub fn[K, V] Lru::bytes(Self[K, V]) -> Int64
+pub fn[K, V] Lru::capacity_slots(Self[K, V]) -> Int32
+pub fn[K, V] Lru::clear(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Lru::compact(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Lru::contains(Self[K, V], K) -> Bool
+pub fn[K : Eq + Hash, V] Lru::demote(Self[K, V], K) -> Unit
+pub fn[K : Eq + Hash, V] Lru::entry_bytes(Self[K, V], K) -> Int64?
+pub fn[K, V] Lru::evicted_bytes(Self[K, V]) -> UInt64
+pub fn[K, V] Lru::evictions(Self[K, V]) -> UInt64
+pub fn[K : Eq + Hash, V] Lru::get(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Lru::get_or_insert(Self[K, V], K, () -> (V, Int64) raise?) -> V raise?
+pub fn[K, V] Lru::hits(Self[K, V]) -> UInt64
+pub fn[K, V] Lru::is_empty(Self[K, V]) -> Bool
+pub fn[K, V] Lru::iter(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Lru::iter2(Self[K, V]) -> Iter2[K, V]
+pub fn[K, V] Lru::iter_lru(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Lru::iter_mru(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Lru::length(Self[K, V]) -> Int32
+pub fn[K, V] Lru::max_bytes(Self[K, V]) -> Int64
+pub fn[K, V] Lru::max_entries(Self[K, V]) -> Int32
+pub fn[K, V] Lru::misses(Self[K, V]) -> UInt64
+pub fn[K : Eq + Hash, V] Lru::new(Int32, max_bytes? : Int64) -> Self[K, V]
+pub fn[K : Eq + Hash, V] Lru::peek(Self[K, V], K) -> V?
+pub fn[K, V] Lru::peek_lru(Self[K, V]) -> (K, V)?
+pub fn[K, V] Lru::peek_mru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Lru::pop(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Lru::pop_lru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Lru::pop_mru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Lru::put(Self[K, V], K, V, bytes? : Int64) -> PutOutcome[V]
+pub fn[K : Eq + Hash, V] Lru::remove(Self[K, V], K) -> Bool
+pub fn[K, V] Lru::reset_stats(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Lru::resize(Self[K, V], max_entries? : Int32, max_bytes? : Int64) -> Int32
+pub fn[K : Eq + Hash, V] Lru::resize_evicting(Self[K, V], max_entries? : Int32, max_bytes? : Int64, (K, V) -> Unit raise?) -> Int32 raise?
+pub fn[K : Eq + Hash, V] Lru::retain(Self[K, V], (K, V) -> Bool raise?) -> Int32 raise?
+pub fn[K : Eq + Hash, V] Lru::set(Self[K, V], K, V, bytes? : Int64) -> Unit
+pub fn[K : Eq + Hash, V] Lru::set_evicting(Self[K, V], K, V, bytes? : Int64, (K, V) -> Unit raise?) -> PutOutcome[V] raise?
+pub fn[K, V] Lru::stats(Self[K, V]) -> Stats
+pub fn[K : Eq + Hash, V] Lru::touch(Self[K, V], K) -> Unit
+pub fn[K : Eq + Hash, V] Lru::try_get_or_insert(Self[K, V], K, () -> (V, Int64)? raise?) -> V? raise?
+
+type MeasurableWeigher[K, V]
+pub fn[K, V] MeasurableWeigher::new(overhead? : Int64) -> Self[K, V]
+pub fn[K, V : Measurable] MeasurableWeigher::weight(Self[K, V], K, V) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PutOutcome[V] {
+  Inserted
+  Replaced(V)
+  Rejected
+}
+pub fn[V] PutOutcome::is_accepted(Self[V]) -> Bool
+pub fn[V] PutOutcome::replaced(Self[V]) -> V?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RowSummary {
+  bucket_count : Int32
+  entries : Int32
+  bytes : Int64
+  max_bytes : Int64
+  hits : UInt64
+  misses : UInt64
+  bucket_evictions : UInt64
+  cross_evictions : UInt64
+  cross_evicted_bytes : UInt64
+}
+pub fn RowSummary::hit_rate(Self) -> Double
+pub fn RowSummary::summary(Self) -> String
+pub fn RowSummary::total_evictions(Self) -> UInt64
+
+type Sieve[K, V]
+pub fn[K, V] Sieve::any(Self[K, V], (K, V) -> Bool raise?) -> Bool raise?
+pub fn[K, V] Sieve::bytes(Self[K, V]) -> Int64
+pub fn[K, V] Sieve::capacity_slots(Self[K, V]) -> Int32
+pub fn[K, V] Sieve::clear(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Sieve::compact(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Sieve::contains(Self[K, V], K) -> Bool
+pub fn[K : Eq + Hash, V] Sieve::entry_bytes(Self[K, V], K) -> Int64?
+pub fn[K, V] Sieve::evicted_bytes(Self[K, V]) -> UInt64
+pub fn[K, V] Sieve::evictions(Self[K, V]) -> UInt64
+pub fn[K : Eq + Hash, V] Sieve::get(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Sieve::get_or_insert(Self[K, V], K, () -> (V, Int64) raise?) -> V raise?
+pub fn[K, V] Sieve::hits(Self[K, V]) -> UInt64
+pub fn[K, V] Sieve::is_empty(Self[K, V]) -> Bool
+pub fn[K, V] Sieve::iter(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Sieve::iter2(Self[K, V]) -> Iter2[K, V]
+pub fn[K, V] Sieve::iter_lru(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Sieve::iter_mru(Self[K, V]) -> Iter[(K, V)]
+pub fn[K, V] Sieve::length(Self[K, V]) -> Int32
+pub fn[K, V] Sieve::max_bytes(Self[K, V]) -> Int64
+pub fn[K, V] Sieve::max_entries(Self[K, V]) -> Int32
+pub fn[K, V] Sieve::misses(Self[K, V]) -> UInt64
+pub fn[K : Eq + Hash, V] Sieve::new(Int32, max_bytes? : Int64) -> Self[K, V]
+pub fn[K : Eq + Hash, V] Sieve::peek(Self[K, V], K) -> V?
+pub fn[K, V] Sieve::peek_lru(Self[K, V]) -> (K, V)?
+pub fn[K, V] Sieve::peek_mru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Sieve::peek_visited(Self[K, V], K) -> Bool?
+pub fn[K : Eq + Hash, V] Sieve::pop(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Sieve::pop_lru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Sieve::pop_mru(Self[K, V]) -> (K, V)?
+pub fn[K : Eq + Hash, V] Sieve::put(Self[K, V], K, V, bytes? : Int64) -> PutOutcome[V]
+pub fn[K : Eq + Hash, V] Sieve::remove(Self[K, V], K) -> Bool
+pub fn[K, V] Sieve::reset_stats(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] Sieve::resize(Self[K, V], max_entries? : Int32, max_bytes? : Int64) -> Int32
+pub fn[K : Eq + Hash, V] Sieve::resize_evicting(Self[K, V], max_entries? : Int32, max_bytes? : Int64, (K, V) -> Unit raise?) -> Int32 raise?
+pub fn[K : Eq + Hash, V] Sieve::retain(Self[K, V], (K, V) -> Bool raise?) -> Int32 raise?
+pub fn[K : Eq + Hash, V] Sieve::set(Self[K, V], K, V, bytes? : Int64) -> Unit
+pub fn[K : Eq + Hash, V] Sieve::set_evicting(Self[K, V], K, V, bytes? : Int64, (K, V) -> Unit raise?) -> PutOutcome[V] raise?
+pub fn[K, V] Sieve::stats(Self[K, V]) -> Stats
+pub fn[K : Eq + Hash, V] Sieve::try_get_or_insert(Self[K, V], K, () -> (V, Int64)? raise?) -> V? raise?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Stats {
+  entries : Int32
+  bytes : Int64
+  max_entries : Int32
+  max_bytes : Int64
+  hits : UInt64
+  misses : UInt64
+  evictions : UInt64
+  evicted_bytes : UInt64
+}
+pub fn Stats::hit_rate(Self) -> Double
+pub fn Stats::summary(Self) -> String
+
+type StringWeigher[K]
+pub fn[K] StringWeigher::new(overhead? : Int64) -> Self[K]
+pub fn[K] StringWeigher::weight(Self[K], K, String) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TtlEntry[V] {
+  value : V
+  inserted_at : UInt64
+  expires_at : UInt64
+}
+
+type WeightedCache[K, V]
+pub fn[K, V] WeightedCache::cache(Self[K, V]) -> Lru[K, V]
+pub fn[K : Eq + Hash, V] WeightedCache::get_or_compute(Self[K, V], K, (K) -> V raise?) -> V raise?
+pub fn[K, V] WeightedCache::new(Lru[K, V], (K, V) -> Int64) -> Self[K, V]
+pub fn[K : Eq + Hash, V] WeightedCache::put(Self[K, V], K, V) -> PutOutcome[V]
+pub fn[K : Eq + Hash, V] WeightedCache::try_get_or_compute(Self[K, V], K, (K) -> V? raise?) -> V? raise?
+pub fn[K, V] WeightedCache::weight(Self[K, V], K, V) -> Int64
+
+// Type aliases
+
+// Traits
+pub(open) trait CacheKey {
+  fn encode_key(Self, KeyEncoder) -> Unit
+}
+pub impl CacheKey for Unit
+pub impl CacheKey for Bool
+pub impl CacheKey for Byte
+pub impl CacheKey for Char
+pub impl CacheKey for Int32
+pub impl CacheKey for Int16
+pub impl CacheKey for Int64
+pub impl CacheKey for UInt32
+pub impl CacheKey for UInt16
+pub impl CacheKey for UInt64
+pub impl CacheKey for String
+pub impl[T : CacheKey] CacheKey for T?
+pub impl[T : CacheKey] CacheKey for FixedArray[T]
+pub impl CacheKey for Bytes
+pub impl[T : CacheKey] CacheKey for Array[T]
+
+pub(open) trait Measurable {
+  fn byte_weight(Self) -> Int64
+}
+pub impl Measurable for Bool
+pub impl Measurable for Byte
+pub impl Measurable for Char
+pub impl Measurable for Int32
+pub impl Measurable for Int16
+pub impl Measurable for Int64
+pub impl Measurable for UInt32
+pub impl Measurable for UInt16
+pub impl Measurable for UInt64
+pub impl Measurable for Float
+pub impl Measurable for Double
+pub impl Measurable for String
+pub impl[T : Measurable] Measurable for T?
+pub impl[T : Measurable] Measurable for FixedArray[T]
+pub impl Measurable for Bytes
+pub impl[T : Measurable] Measurable for Array[T]

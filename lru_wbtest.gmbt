@@ -1,0 +1,612 @@
+///|
+fn[K : Eq + Hash, V] assert_invariants(lru : Lru[K, V]) -> Unit raise {
+  let cap = lru.slots.length()
+  assert_true(lru.max_entries >= 0)
+  assert_true(lru.max_bytes >= 0L)
+  assert_true(lru.active_len >= 0)
+  assert_true(lru.active_len <= lru.max_entries)
+  assert_true(lru.cur_bytes >= 0L)
+  assert_true(lru.cur_bytes <= lru.max_bytes)
+  assert_eq(lru.index.length(), lru.active_len)
+
+  // Forward MRU -> LRU walk
+  let fwd : Array[Int32] = []
+  let seen = Array::make(cap, false)
+  let mut sum_bytes : Int64 = 0L
+  let mut prev = NONE
+  let mut cur = lru.head
+  while cur != NONE {
+    assert_true(cur >= 0 && cur < cap)
+    assert_true(!seen[cur])
+    seen[cur] = true
+    let e = match lru.slots[cur] {
+      Occupied(en) => en
+      Vacant(_) => fail("forward walk hit vacant slot")
+    }
+    assert_eq(e.prev, prev)
+    assert_true(e.bytes >= 0L)
+    assert_eq(lru.index.get(e.key), Some(cur))
+    sum_bytes += e.bytes
+    fwd.push(cur)
+    prev = cur
+    cur = e.next
+  }
+  assert_eq(prev, lru.tail)
+  assert_eq(fwd.length(), lru.active_len)
+  assert_eq(sum_bytes, lru.cur_bytes)
+
+  // Reverse LRU -> MRU walk must match exact reverse of forward walk
+  let mut rev_i = fwd.length() - 1
+  let mut next = NONE
+  cur = lru.tail
+  while cur != NONE {
+    assert_true(rev_i >= 0)
+    assert_eq(cur, fwd[rev_i])
+    let e = match lru.slots[cur] {
+      Occupied(en) => en
+      Vacant(_) => fail("reverse walk hit vacant slot")
+    }
+    assert_eq(e.next, next)
+    next = cur
+    cur = e.prev
+    rev_i -= 1
+  }
+  assert_eq(rev_i, -1)
+  assert_eq(next, lru.head)
+
+  // Free list must be acyclic and disjoint from occupied slots
+  let mut free_count = 0
+  let mut f = lru.free_head
+  while f != NONE {
+    assert_true(f >= 0 && f < cap)
+    assert_true(!seen[f])
+    seen[f] = true
+    let nf = match lru.slots[f] {
+      Vacant(nxt) => nxt
+      Occupied(_) => fail("free list hit occupied slot")
+    }
+    free_count += 1
+    f = nf
+  }
+  assert_eq(lru.active_len + free_count, cap)
+}
+
+///|
+fn[K : Eq + Hash, V] assert_sieve_invariants(
+  sieve : Sieve[K, V],
+) -> Unit raise {
+  let cap = sieve.slots.length()
+  assert_true(sieve.max_entries >= 0)
+  assert_true(sieve.max_bytes >= 0L)
+  assert_true(sieve.active_len >= 0)
+  assert_true(sieve.active_len <= sieve.max_entries)
+  assert_true(sieve.cur_bytes >= 0L)
+  assert_true(sieve.cur_bytes <= sieve.max_bytes)
+  assert_eq(sieve.index.length(), sieve.active_len)
+
+  let fwd : Array[Int32] = []
+  let seen = Array::make(cap, false)
+  let mut sum_bytes : Int64 = 0L
+  let mut prev = NONE
+  let mut cur = sieve.head
+  let mut hand_found = sieve.hand == NONE
+  while cur != NONE {
+    assert_true(cur >= 0 && cur < cap)
+    assert_true(!seen[cur])
+    seen[cur] = true
+    if cur == sieve.hand {
+      hand_found = true
+    }
+    let e = match sieve.slots[cur] {
+      Occupied(en) => en
+      Vacant(_) => fail("sieve forward walk hit vacant slot")
+    }
+    assert_eq(e.prev, prev)
+    assert_true(e.bytes >= 0L)
+    assert_eq(sieve.index.get(e.key), Some(cur))
+    sum_bytes += e.bytes
+    fwd.push(cur)
+    prev = cur
+    cur = e.next
+  }
+  assert_true(hand_found)
+  assert_eq(prev, sieve.tail)
+  assert_eq(fwd.length(), sieve.active_len)
+  assert_eq(sum_bytes, sieve.cur_bytes)
+
+  let mut free_count = 0
+  let mut f = sieve.free_head
+  while f != NONE {
+    assert_true(f >= 0 && f < cap)
+    assert_true(!seen[f])
+    seen[f] = true
+    let nf = match sieve.slots[f] {
+      Vacant(nxt) => nxt
+      Occupied(_) => fail("sieve free list hit occupied slot")
+    }
+    free_count += 1
+    f = nf
+  }
+  assert_eq(sieve.active_len + free_count, cap)
+}
+
+///|
+priv struct Rng {
+  mut state : UInt64
+}
+
+///|
+fn Rng::next_u64(self : Rng) -> UInt64 {
+  let mut x = self.state
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  self.state = x
+  x
+}
+
+///|
+fn Rng::range(self : Rng, n : Int32) -> Int32 {
+  (self.next_u64() % n.to_uint64()).to_int()
+}
+
+///|
+type RefItem = #(key : Int32, val : Int32, bytes : Int64)
+
+///|
+/// Naive array-backed reference model ordered MRU (index 0) -> LRU (last).
+priv struct RefLru {
+  items : Array[RefItem]
+  mut max_entries : Int32
+  mut max_bytes : Int64
+  mut cur_bytes : Int64
+  mut hits : UInt64
+  mut misses : UInt64
+  mut evictions : UInt64
+  mut evicted_bytes : UInt64
+}
+
+///|
+fn RefLru::new(max_entries : Int32, max_bytes : Int64) -> RefLru {
+  {
+    items: [],
+    max_entries: if max_entries < 0 { 0 } else { max_entries },
+    max_bytes: if max_bytes < 0L { 0L } else { max_bytes },
+    cur_bytes: 0L,
+    hits: 0UL,
+    misses: 0UL,
+    evictions: 0UL,
+    evicted_bytes: 0UL,
+  }
+}
+
+///|
+fn RefLru::find(self : RefLru, key : Int32) -> Int32 {
+  for i in 0..<self.items.length() {
+    if self.items[i].key == key {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+fn RefLru::evict_last(self : RefLru) -> (Int32, Int32) {
+  let item : RefItem = self.items.pop().unwrap()
+  self.cur_bytes -= item.bytes
+  self.evictions += 1UL
+  self.evicted_bytes += item.bytes.reinterpret_as_uint64()
+  (item.key, item.val)
+}
+
+///|
+fn RefLru::get(self : RefLru, key : Int32) -> Int32? {
+  let i = self.find(key)
+  if i < 0 {
+    self.misses += 1UL
+    None
+  } else {
+    let it : RefItem = self.items.remove(i)
+    self.items.insert(0, it)
+    self.hits += 1UL
+    Some(it.val)
+  }
+}
+
+///|
+fn RefLru::put(self : RefLru, key : Int32, val : Int32, bytes : Int64) -> (
+  PutOutcome[Int32],
+  Array[(Int32, Int32)],
+) {
+  let evicted : Array[(Int32, Int32)] = []
+  if self.max_entries <= 0 || bytes < 0L || bytes > self.max_bytes {
+    return (Rejected, evicted)
+  }
+  let i = self.find(key)
+  if i >= 0 {
+    let old : RefItem = self.items.remove(i)
+    self.cur_bytes -= old.bytes
+    self.items.insert(0, #(key~, val~, bytes = 0L))
+    while bytes > self.max_bytes - self.cur_bytes && self.items.length() > 1 {
+      evicted.push(self.evict_last())
+    }
+    self.items[0] = #(key~, val~, bytes~)
+    self.cur_bytes += bytes
+    (Replaced(old.val), evicted)
+  } else {
+    while (self.items.length() >= self.max_entries ||
+      bytes > self.max_bytes - self.cur_bytes) &&
+      !self.items.is_empty() {
+      evicted.push(self.evict_last())
+    }
+    self.items.insert(0, #(key~, val~, bytes~))
+    self.cur_bytes += bytes
+    (Inserted, evicted)
+  }
+}
+
+///|
+test "50,000-step deterministic differential test against reference LRU model" {
+  let rng : Rng = { state: 0xDEAD_BEEF_CAFE_BABEUL, }
+  let configs : Array[#(
+    init_cap : Int32,
+    init_bytes : Int64,
+    key_space : Int32,
+    steps : Int32,
+  )] = [
+    #(init_cap = 1, init_bytes = 10L, key_space = 6, steps = 5_000),
+    #(init_cap = 4, init_bytes = 24L, key_space = 10, steps = 15_000),
+    #(init_cap = 12, init_bytes = 60L, key_space = 20, steps = 20_000),
+    #(
+      init_cap = 32,
+      init_bytes = 9_223_372_036_854_775_807L,
+      key_space = 48,
+      steps = 10_000,
+    ),
+  ]
+  for cfg in configs {
+    let lru : Lru[Int32, Int32] = Lru::new(
+      cfg.init_cap,
+      max_bytes=cfg.init_bytes,
+    )
+    let model = RefLru::new(cfg.init_cap, cfg.init_bytes)
+    assert_invariants(lru)
+    for step in 0..<cfg.steps {
+      let op = rng.range(100)
+      let key = rng.range(cfg.key_space)
+      let val = step
+      let bytes = (rng.range(20) - 2).to_int64()
+      if op < 24 {
+        assert_eq(lru.get(key), model.get(key))
+      } else if op < 44 {
+        let evicted_actual : Array[(Int32, Int32)] = []
+        let outcome = lru.set_evicting(
+          key,
+          val,
+          bytes~,
+          fn(ek, ev) { evicted_actual.push((ek, ev)) },
+        )
+        let (outcome_m, evicted_m) = model.put(key, val, bytes)
+        assert_eq(outcome, outcome_m)
+        assert_eq(evicted_actual, evicted_m)
+      } else if op < 54 {
+        assert_eq(lru.put(key, val, bytes~), model.put(key, val, bytes).0)
+      } else if op < 61 {
+        let i = model.find(key)
+        assert_eq(
+          lru.peek(key),
+          if i < 0 { None } else { Some(model.items[i].val) },
+        )
+        assert_eq(
+          lru.entry_bytes(key),
+          if i < 0 { None } else { Some(model.items[i].bytes) },
+        )
+        assert_eq(lru.contains(key), i >= 0)
+      } else if op < 67 {
+        lru.touch(key)
+        let i = model.find(key)
+        if i >= 0 {
+          let it = model.items.remove(i)
+          model.items.insert(0, it)
+        }
+      } else if op < 72 {
+        lru.demote(key)
+        let i = model.find(key)
+        if i >= 0 {
+          let it = model.items.remove(i)
+          model.items.push(it)
+        }
+      } else if op < 78 {
+        let i = model.find(key)
+        let exp = if i < 0 {
+          None
+        } else {
+          let rem : RefItem = model.items.remove(i)
+          model.cur_bytes -= rem.bytes
+          Some(rem.val)
+        }
+        assert_eq(lru.pop(key), exp)
+      } else if op < 82 {
+        let exp = if model.items.is_empty() {
+          None
+        } else {
+          let rem : RefItem = model.items.pop().unwrap()
+          model.cur_bytes -= rem.bytes
+          Some((rem.key, rem.val))
+        }
+        assert_eq(lru.pop_lru(), exp)
+      } else if op < 86 {
+        let exp = if model.items.is_empty() {
+          None
+        } else {
+          let rem : RefItem = model.items.remove(0)
+          model.cur_bytes -= rem.bytes
+          Some((rem.key, rem.val))
+        }
+        assert_eq(lru.pop_mru(), exp)
+      } else if op < 90 {
+        let got = lru.get_or_insert(key, fn() { (val, bytes) })
+        let exp = match model.get(key) {
+          Some(v) => v
+          None => {
+            let _ = model.put(key, val, bytes)
+            val
+          }
+        }
+        assert_eq(got, exp)
+      } else if op < 93 {
+        let produce = rng.range(2) == 0
+        let got = lru.try_get_or_insert(
+          key,
+          fn() {
+            if produce { Some((val, bytes)) } else { None }
+          },
+        )
+        let exp = match model.get(key) {
+          Some(v) => Some(v)
+          None =>
+            if produce {
+              let _ = model.put(key, val, bytes)
+              Some(val)
+            } else {
+              None
+            }
+        }
+        assert_eq(got, exp)
+      } else if op < 96 {
+        let rem_actual = lru.retain(fn(k, _) { k % 2 == 0 })
+        let mut rem_m = 0
+        let kept : Array[#(key : Int32, val : Int32, bytes : Int64)] = []
+        for it in model.items {
+          if it.key % 2 == 0 {
+            kept.push(it)
+          } else {
+            model.cur_bytes -= it.bytes
+            rem_m += 1
+          }
+        }
+        model.items.clear()
+        for it in kept {
+          model.items.push(it)
+        }
+        assert_eq(rem_actual, rem_m)
+      } else if op < 98 {
+        let new_cap = rng.range(cfg.init_cap + 4) - 1
+        let new_bytes = if cfg.init_bytes > 1000L {
+          cfg.init_bytes
+        } else {
+          (rng.range(80) - 2).to_int64()
+        }
+        let ev_actual_buf : Array[(Int32, Int32)] = []
+        let ev_actual = lru.resize_evicting(
+          max_entries=new_cap,
+          max_bytes=new_bytes,
+          fn(ek, ev) { ev_actual_buf.push((ek, ev)) },
+        )
+        model.max_entries = if new_cap < 0 { 0 } else { new_cap }
+        model.max_bytes = if new_bytes < 0L { 0L } else { new_bytes }
+        let ev_m_buf : Array[(Int32, Int32)] = []
+        let mut ev_m = 0
+        while (model.items.length() > model.max_entries ||
+          model.cur_bytes > model.max_bytes) &&
+          !model.items.is_empty() {
+          ev_m_buf.push(model.evict_last())
+          ev_m += 1
+        }
+        assert_eq(ev_actual, ev_m)
+        assert_eq(ev_actual_buf, ev_m_buf)
+      } else if op == 98 {
+        lru.compact()
+      } else {
+        lru.clear()
+        model.items.clear()
+        model.cur_bytes = 0L
+      }
+
+      if step % 25 == 0 {
+        assert_invariants(lru)
+        let mru_actual = lru.iter_mru().to_array()
+        let mru_exp = model.items.map(fn(it : RefItem) { (it.key, it.val) })
+        assert_eq(mru_actual, mru_exp)
+        assert_eq(
+          lru.stats(),
+          {
+            entries: model.items.length(),
+            bytes: model.cur_bytes,
+            max_entries: model.max_entries,
+            max_bytes: model.max_bytes,
+            hits: model.hits,
+            misses: model.misses,
+            evictions: model.evictions,
+            evicted_bytes: model.evicted_bytes,
+          },
+        )
+      }
+    }
+    assert_invariants(lru)
+  }
+}
+
+///|
+test "Lru handles >4 GiB Int64 budgets and reentrant callbacks safely" {
+  let eight_gib = 8_000_000_000L
+  let three_gib = 3_000_000_000L
+  let lru : Lru[String, Int32] = Lru::new(8, max_bytes=eight_gib)
+  assert_eq(lru.put("a", 1, bytes=three_gib), Inserted)
+  assert_eq(lru.put("b", 2, bytes=three_gib), Inserted)
+  assert_eq(lru.bytes(), 6_000_000_000L)
+
+  // Reentrant callback pops "a" and inserts "c" during update of tail "a".
+  // Deferred callbacks ensure "a" and cur_bytes are already finalized first.
+  let seen : Array[(String, Int32)] = []
+  let out = lru.set_evicting(
+    "a",
+    10,
+    bytes=6_000_000_000L,
+    fn(k, v) {
+      assert_invariants(lru) catch {
+        _ => abort("invariant broken inside set_evicting callback")
+      }
+      seen.push((k, v))
+      let _ = lru.pop("a")
+      lru.set("c", 3, bytes=three_gib)
+      assert_invariants(lru) catch {
+        _ => abort("invariant broken after reentrant mutations")
+      }
+    },
+  )
+  assert_eq(out, Replaced(1))
+  assert_eq(seen, [("b", 2)])
+  assert_eq(lru.peek("a"), None)
+  assert_eq(lru.peek("c"), Some(3))
+  assert_eq(lru.bytes(), three_gib)
+  assert_invariants(lru)
+
+  // Reentrant clear inside resize_evicting callback
+  let res_seen : Array[(String, Int32)] = []
+  let evicted = lru.resize_evicting(
+    max_bytes=1_000_000_000L,
+    fn(k, v) {
+      res_seen.push((k, v))
+      lru.clear()
+      lru.compact()
+      assert_invariants(lru) catch {
+        _ => abort("invariant broken inside resize_evicting callback")
+      }
+    },
+  )
+  assert_eq(evicted, 1)
+  assert_eq(res_seen, [("c", 3)])
+  assert_true(lru.is_empty())
+  assert_invariants(lru)
+}
+
+///|
+test "Lru compact reclaims high-water arena slots and preserves order" {
+  let lru : Lru[Int32, Int32] = Lru::new(2000)
+  for i in 0..<2000 {
+    lru.set(i, i * 10)
+  }
+  assert_eq(lru.capacity_slots(), 2000)
+  assert_eq(lru.resize(max_entries=16), 1984)
+  assert_eq(lru.length(), 16)
+  assert_eq(lru.capacity_slots(), 2000)
+  let before = lru.iter_mru().to_array()
+  lru.compact()
+  assert_eq(lru.capacity_slots(), 16)
+  assert_eq(lru.free_head, NONE)
+  assert_eq(lru.iter_mru().to_array(), before)
+  assert_invariants(lru)
+}
+
+///|
+test "Lru 1,000,000-op hot-path soak test preserves bounded arena and invariants" {
+  let lru : Lru[Int32, Int32] = Lru::new(256, max_bytes=256L * 16L)
+  let rng : Rng = { state: 0x1234_5678_9ABC_DEF0UL, }
+  for i in 0..<1_000_000 {
+    let k = rng.range(320)
+    if (i & 3) != 0 {
+      let _ = lru.get(k)
+    } else {
+      lru.set(k, i, bytes=16L)
+    }
+  }
+  assert_true(lru.capacity_slots() <= 256)
+  assert_true(lru.hits() > 0UL)
+  assert_true(lru.evictions() > 0UL)
+  assert_invariants(lru)
+}
+
+///|
+test "Sieve 25,000-step stress test preserves hand, free-list, byte-budget, and compaction invariants" {
+  let rng : Rng = { state: 0xC0FF_EE11_2233_4455UL, }
+  let sieve : Sieve[Int32, Int32] = Sieve::new(16, max_bytes=120L)
+  assert_sieve_invariants(sieve)
+  for step in 0..<25_000 {
+    let op = rng.range(100)
+    let key = rng.range(32)
+    let bytes = (rng.range(24) - 2).to_int64()
+    if op < 35 {
+      let _ = sieve.get(key)
+    } else if op < 65 {
+      let _ = sieve.set_evicting(key, step, bytes~, fn(_, _) { () })
+    } else if op < 75 {
+      let _ = sieve.pop(key)
+    } else if op < 80 {
+      let _ = sieve.pop_lru()
+    } else if op < 85 {
+      let _ = sieve.pop_mru()
+    } else if op < 90 {
+      let _ = sieve.retain(fn(k, _) { k % 3 != 0 })
+    } else if op < 95 {
+      let new_cap = rng.range(24) - 1
+      let new_bytes = (rng.range(160) - 2).to_int64()
+      let _ = sieve.resize(max_entries=new_cap, max_bytes=new_bytes)
+    } else if op < 98 { sieve.compact() } else { sieve.clear() }
+    if step % 20 == 0 {
+      assert_sieve_invariants(sieve)
+    }
+  }
+  sieve.compact()
+  assert_sieve_invariants(sieve)
+  assert_eq(sieve.free_head, NONE)
+}
+
+///|
+fn expect_outcome(
+  actual : PutOutcome[Int32],
+  expected : PutOutcome[Int32],
+) -> Unit raise {
+  assert_eq(actual, expected)
+}
+
+///|
+test "ambient LogicalClock TTL whitebox invariants, saturation, and expired replacement" {
+  given clock : LogicalClock = LogicalClock::new(start=10UL)
+  let cache : Lru[String, TtlEntry[Int32]] = Lru::new(4, max_bytes=64L)
+  expect_outcome(ttl_put(cache, "a", 1, 5UL, 8L), .Inserted)
+  expect_outcome(ttl_put(cache, "max", 2, U64_MAX, 8L), .Inserted)
+  assert_invariants(cache)
+
+  // Saturating UInt64 TTL stays alive and never wraps to 9UL
+  assert_eq(ttl_get(cache, "max"), Some(2))
+  assert_eq(clock.now(), 10UL)
+
+  // Advance past "a"'s TTL: replacing expired "a" returns .Inserted, not .Replaced(1)
+  let _ = clock.advance(5UL)
+  expect_outcome(ttl_put(cache, "a", 99, 5UL, 12L), .Inserted)
+  expect_outcome(ttl_put(cache, "a", 100, 5UL, 12L), .Replaced(99))
+  assert_eq(ttl_get(cache, "a"), Some(100))
+  assert_eq(cache.bytes(), 20L)
+  assert_invariants(cache)
+
+  // Expired ttl_get removes the entry, records a miss (not a hit), and does not inflate evictions
+  let hits_before = cache.hits()
+  let misses_before = cache.misses()
+  let _ = clock.advance(5UL)
+  assert_eq(ttl_get(cache, "a"), None)
+  assert_eq(cache.hits(), hits_before)
+  assert_eq(cache.misses(), misses_before + 1UL)
+  assert_eq(cache.evictions(), 0UL)
+  assert_invariants(cache)
+}

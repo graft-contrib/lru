@@ -1,0 +1,7 @@
+// Graft type-level API (NamedTuple RowCache, const N generics, Match Types,
+// associated-type Evictor/Weigher, and Rank-1 HKT CacheTransform).
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+}

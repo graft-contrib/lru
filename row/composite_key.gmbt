@@ -1,0 +1,314 @@
+///|
+/// Composite multi-field cache keys via `FromStruct[T]` + `All[R, @lru.CacheKey]`
+/// (look up by any `#(...)` NamedTuple, positional Tuple, or accessible
+/// `pub(all) struct` with zero boilerplate `Eq`/`Hash` key types) and
+/// variadic-arity `Fn[Args, Out]` memoization (`memoize_fn`,
+/// `memoize_fn_weighted`, `memoize_fn_measured`, `memoize_call`).
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] write_row_key(
+  row : R,
+  enc : @lru.KeyEncoder,
+) -> Unit where All[R, @lru.CacheKey] {
+  #inline match R {
+    #() => {
+      ignore(row)
+      ignore(enc)
+    }
+    #(K : V, ..Rest) => {
+      let (v, rest) = split_head(row)
+      enc.write_label(label_name[K]())
+      @lru.CacheKey::encode_key(v, enc)
+      write_row_key[Rest](rest, enc)
+    }
+  }
+}
+
+///|
+#graft.monomorph
+fn[T : Tuple] write_tuple_key(
+  tup : T,
+  enc : @lru.KeyEncoder,
+) -> Unit where All[T, @lru.CacheKey] {
+  #inline match T {
+    () => {
+      ignore(tup)
+      ignore(enc)
+    }
+    (H, ..Tail) => {
+      let (h, tail) = split_head(tup)
+      enc.write_byte(b'\xF1')
+      @lru.CacheKey::encode_key(h, enc)
+      write_tuple_key[Tail](tail, enc)
+    }
+  }
+}
+
+///|
+/// Encodes any `NamedTuple` row `R` whose fields satisfy `@lru.CacheKey` into a
+/// collision-free `@lru.CompositeKey` (including field label names so distinct
+/// row schemas never collide).
+#graft.monomorph
+pub fn[R : NamedTuple] encode_row_key(
+  row : R,
+) -> @lru.CompositeKey where All[R, @lru.CacheKey] {
+  let enc = @lru.KeyEncoder::new()
+  enc.write_byte(b'\xE1')
+  write_row_key[R](row, enc)
+  enc.finish()
+}
+
+///|
+/// Encodes any positional `Tuple` `T` whose elements satisfy `@lru.CacheKey`
+/// into a collision-free `@lru.CompositeKey`.
+#graft.monomorph
+pub fn[T : Tuple] encode_tuple_key(
+  tup : T,
+) -> @lru.CompositeKey where All[T, @lru.CacheKey] {
+  let enc = @lru.KeyEncoder::new()
+  enc.write_byte(b'\xE2')
+  write_tuple_key[T](tup, enc)
+  enc.finish()
+}
+
+///|
+/// Zero-macro structural `@lru.CompositeKey` encoder for any accessible
+/// `pub(all) struct` `T` whose fields satisfy `@lru.CacheKey`
+/// (`FromStruct[T]` + `All[..., @lru.CacheKey]`).
+#graft.monomorph
+pub fn[T] encode_struct_key(
+  key : T,
+) -> @lru.CompositeKey where All[FromStruct[T], @lru.CacheKey] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => encode_row_key[R](from_struct[T](key))
+    P : Tuple => encode_tuple_key[P](from_struct[T](key))
+    _ =>
+      @graft.compile_error!(
+        "encode_struct_key requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Inserts `key -> value` into `cache` using any `NamedTuple` composite key `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, V] put_by_row(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : R,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] where All[R, @lru.CacheKey] {
+  cache.put(encode_row_key[R](key), value, bytes~)
+}
+
+///|
+/// Looks up `key` in `cache` using any `NamedTuple` composite key `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, V] get_by_row(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : R,
+) -> V? where All[R, @lru.CacheKey] {
+  cache.get(encode_row_key[R](key))
+}
+
+///|
+/// Peeks `key` in `cache` using any `NamedTuple` composite key `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, V] peek_by_row(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : R,
+) -> V? where All[R, @lru.CacheKey] {
+  cache.peek(encode_row_key[R](key))
+}
+
+///|
+/// Removes `key` from `cache` using any `NamedTuple` composite key `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, V] remove_by_row(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : R,
+) -> Bool where All[R, @lru.CacheKey] {
+  cache.remove(encode_row_key[R](key))
+}
+
+///|
+/// Error-polymorphic (`raise?`) lookup-or-compute keyed by any `NamedTuple` `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, V] get_or_compute_by_row(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : R,
+  compute : (R) -> (V, Int64) raise?,
+) -> V raise? where All[R, @lru.CacheKey] {
+  let ck = encode_row_key[R](key)
+  match cache.get(ck) {
+    Some(v) => v
+    None => {
+      let (v, bytes) = compute(key)
+      let _ = cache.put(ck, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// Inserts `key -> value` into `cache` using any accessible `pub(all) struct`
+/// key `K` with zero boilerplate `Eq`/`Hash` impls.
+#graft.monomorph
+pub fn[K, V] put_by_struct(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : K,
+  value : V,
+  bytes : Int64,
+) -> @lru.PutOutcome[V] where All[FromStruct[K], @lru.CacheKey] {
+  cache.put(encode_struct_key[K](key), value, bytes~)
+}
+
+///|
+/// Looks up `key` in `cache` using any accessible `pub(all) struct` key `K`.
+#graft.monomorph
+pub fn[K, V] get_by_struct(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : K,
+) -> V? where All[FromStruct[K], @lru.CacheKey] {
+  cache.get(encode_struct_key[K](key))
+}
+
+///|
+/// Peeks `key` in `cache` using any accessible `pub(all) struct` key `K`.
+#graft.monomorph
+pub fn[K, V] peek_by_struct(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : K,
+) -> V? where All[FromStruct[K], @lru.CacheKey] {
+  cache.peek(encode_struct_key[K](key))
+}
+
+///|
+/// Removes `key` from `cache` using any accessible `pub(all) struct` key `K`.
+#graft.monomorph
+pub fn[K, V] remove_by_struct(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : K,
+) -> Bool where All[FromStruct[K], @lru.CacheKey] {
+  cache.remove(encode_struct_key[K](key))
+}
+
+///|
+/// Error-polymorphic (`raise?`) lookup-or-compute keyed by any accessible
+/// `pub(all) struct` `K`.
+#graft.monomorph
+pub fn[K, V] get_or_compute_by_struct(
+  cache : @lru.Lru[@lru.CompositeKey, V],
+  key : K,
+  compute : (K) -> (V, Int64) raise?,
+) -> V raise? where All[FromStruct[K], @lru.CacheKey] {
+  let ck = encode_struct_key[K](key)
+  match cache.get(ck) {
+    Some(v) => v
+    None => {
+      let (v, bytes) = compute(key)
+      let _ = cache.put(ck, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// One-shot variadic-arity memoized invocation of any multi-argument function
+/// `f : Fn[Args, Out] raise?` with tuple arguments `args`, caching results in
+/// `cache` under `encode_tuple_key[Args](args)`.
+#graft.monomorph
+pub fn[Args : Tuple, Out] memoize_call(
+  cache : @lru.Lru[@lru.CompositeKey, Out],
+  f : Fn[Args, Out] raise?,
+  args : Args,
+) -> Out raise? where All[Args, @lru.CacheKey] {
+  let ck = encode_tuple_key[Args](args)
+  match cache.get(ck) {
+    Some(v) => v
+    None => {
+      let out = call_tupled(f, args)
+      let _ = cache.put(ck, out, bytes=0L)
+      out
+    }
+  }
+}
+
+///|
+/// Wraps any positional multi-argument function `f : Fn[Args, Out] raise?`
+/// (0-arg, 1-arg, 2-arg, 3-arg, ..., pure or raising) into a native
+/// multi-argument memoized function backed by `cache` and collision-free
+/// `All[Args, @lru.CacheKey]` composite keys.
+#graft.monomorph
+pub fn[Args : Tuple, Out] memoize_fn(
+  cache : @lru.Lru[@lru.CompositeKey, Out],
+  f : Fn[Args, Out] raise?,
+) -> Fn[Args, Out] raise? where All[Args, @lru.CacheKey] {
+  untuple(
+    fn(args : Args) -> Out raise? {
+      let ck = encode_tuple_key[Args](args)
+      match cache.get(ck) {
+        Some(v) => v
+        None => {
+          let out = call_tupled(f, args)
+          let _ = cache.put(ck, out, bytes=0L)
+          out
+        }
+      }
+    },
+  )
+}
+
+///|
+/// Wraps any positional multi-argument function `f : Fn[Args, Out] raise?`
+/// into a native multi-argument memoized function charging `weigh(out)` bytes
+/// per cached result in `cache`.
+#graft.monomorph
+pub fn[Args : Tuple, Out] memoize_fn_weighted(
+  cache : @lru.Lru[@lru.CompositeKey, Out],
+  weigh : (Out) -> Int64,
+  f : Fn[Args, Out] raise?,
+) -> Fn[Args, Out] raise? where All[Args, @lru.CacheKey] {
+  untuple(
+    fn(args : Args) -> Out raise? {
+      let ck = encode_tuple_key[Args](args)
+      match cache.get(ck) {
+        Some(v) => v
+        None => {
+          let out = call_tupled(f, args)
+          let bytes = weigh(out)
+          let _ = cache.put(ck, out, bytes~)
+          out
+        }
+      }
+    },
+  )
+}
+
+///|
+/// Wraps any positional multi-argument function `f : Fn[Args, Out] raise?`
+/// returning an accessible `pub(all) struct` `Out` into a native
+/// multi-argument memoized function that automatically computes byte weight
+/// structurally via `overhead + measure_struct[Out](out)`.
+#graft.monomorph
+pub fn[Args : Tuple, Out] memoize_fn_measured(
+  cache : @lru.Lru[@lru.CompositeKey, Out],
+  overhead : Int64,
+  f : Fn[Args, Out] raise?,
+) -> Fn[Args, Out] raise? where All[Args, @lru.CacheKey], All[FromStruct[Out], @lru.Measurable] {
+  untuple(
+    fn(args : Args) -> Out raise? {
+      let ck = encode_tuple_key[Args](args)
+      match cache.get(ck) {
+        Some(v) => v
+        None => {
+          let out = call_tupled(f, args)
+          let bytes = overhead + measure_struct[Out](out)
+          let _ = cache.put(ck, out, bytes~)
+          out
+        }
+      }
+    },
+  )
+}

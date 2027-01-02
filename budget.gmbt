@@ -1,0 +1,937 @@
+///|
+/// Pure-MoonBit runtime primitives supporting multi-bucket byte-budget
+/// coordination (`BudgetCoord`, `Bucket[K, V]`, `RowSummary`), structural
+/// memory sizing (`Measurable`), and weighted cache handles (`WeightedCache`).
+///
+/// Exported on root `graft-contrib/lru` so MoonBit callers and Graft
+/// `graft-contrib/lru/row` monomorphizations share one nominal type identity.
+
+///|
+/// Standard MoonBit trait for types with a deterministic runtime memory-weight
+/// estimate in bytes. Composes with `FromStruct[T]` + `All` in `lru/row` for
+/// zero-macro structural byte weighing of any accessible `pub(all) struct`.
+pub(open) trait Measurable {
+  byte_weight(Self) -> Int64
+}
+
+///|
+pub impl Measurable for Bool with byte_weight(_self) {
+  1L
+}
+
+///|
+pub impl Measurable for Byte with byte_weight(_self) {
+  1L
+}
+
+///|
+pub impl Measurable for Int16 with byte_weight(_self) {
+  2L
+}
+
+///|
+pub impl Measurable for UInt16 with byte_weight(_self) {
+  2L
+}
+
+///|
+pub impl Measurable for Int32 with byte_weight(_self) {
+  4L
+}
+
+///|
+pub impl Measurable for UInt32 with byte_weight(_self) {
+  4L
+}
+
+///|
+pub impl Measurable for Char with byte_weight(_self) {
+  4L
+}
+
+///|
+pub impl Measurable for Float with byte_weight(_self) {
+  4L
+}
+
+///|
+pub impl Measurable for Int64 with byte_weight(_self) {
+  8L
+}
+
+///|
+pub impl Measurable for UInt64 with byte_weight(_self) {
+  8L
+}
+
+///|
+pub impl Measurable for Double with byte_weight(_self) {
+  8L
+}
+
+///|
+pub impl Measurable for String with byte_weight(self) {
+  self.length().to_int64() * 2L
+}
+
+///|
+pub impl Measurable for Bytes with byte_weight(self) {
+  self.length().to_int64()
+}
+
+///|
+pub impl[T : Measurable] Measurable for T? with byte_weight(self) {
+  match self {
+    Some(v) => 8L + Measurable::byte_weight(v)
+    None => 8L
+  }
+}
+
+///|
+pub impl[T : Measurable] Measurable for Array[T] with byte_weight(self) {
+  let mut sum = 24L
+  for item in self {
+    sum += Measurable::byte_weight(item)
+  }
+  sum
+}
+
+///|
+pub impl[T : Measurable] Measurable for FixedArray[T] with byte_weight(self) {
+  let mut sum = 16L
+  for item in self {
+    sum += Measurable::byte_weight(item)
+  }
+  sum
+}
+
+///|
+/// Constant-weight weigher charging `per_entry` bytes for every entry.
+struct FixedWeigher[K, V] {
+  per_entry : Int64
+  _phantom : (K, V)?
+}
+
+///|
+pub fn[K, V] FixedWeigher::new(per_entry : Int64) -> FixedWeigher[K, V] {
+  { per_entry, _phantom: None, }
+}
+
+///|
+pub fn[K, V] FixedWeigher::weight(
+  self : FixedWeigher[K, V],
+  _key : K,
+  _value : V,
+) -> Int64 {
+  self.per_entry
+}
+
+///|
+/// Byte-buffer weigher charging `overhead + value.length()` bytes.
+struct BytesWeigher[K] {
+  overhead : Int64
+  _phantom : K?
+}
+
+///|
+pub fn[K] BytesWeigher::new(overhead~ : Int64 = 0L) -> BytesWeigher[K] {
+  { overhead, _phantom: None, }
+}
+
+///|
+pub fn[K] BytesWeigher::weight(
+  self : BytesWeigher[K],
+  _key : K,
+  value : Bytes,
+) -> Int64 {
+  self.overhead + value.length().to_int64()
+}
+
+///|
+/// UTF-16 `String` weigher charging `overhead + value.length() * 2` bytes.
+struct StringWeigher[K] {
+  overhead : Int64
+  _phantom : K?
+}
+
+///|
+pub fn[K] StringWeigher::new(overhead~ : Int64 = 0L) -> StringWeigher[K] {
+  { overhead, _phantom: None, }
+}
+
+///|
+pub fn[K] StringWeigher::weight(
+  self : StringWeigher[K],
+  _key : K,
+  value : String,
+) -> Int64 {
+  self.overhead + value.length().to_int64() * 2L
+}
+
+///|
+/// Combined key+value UTF-16 `String` weigher charging both key and value
+/// footprint plus fixed entry `overhead`.
+#derive(Eq, Debug)
+pub(all) struct KeyedStringWeigher {
+  overhead : Int64
+}
+
+///|
+pub fn KeyedStringWeigher::weight(
+  self : KeyedStringWeigher,
+  key : String,
+  value : String,
+) -> Int64 {
+  self.overhead + (key.length() + value.length()).to_int64() * 2L
+}
+
+///|
+/// Combined `String` key + `Bytes` payload weigher.
+#derive(Eq, Debug)
+pub(all) struct KeyedBytesWeigher {
+  overhead : Int64
+}
+
+///|
+pub fn KeyedBytesWeigher::weight(
+  self : KeyedBytesWeigher,
+  key : String,
+  value : Bytes,
+) -> Int64 {
+  self.overhead + key.length().to_int64() * 2L + value.length().to_int64()
+}
+
+///|
+/// Weigher delegating directly to any `Measurable` value type plus `overhead`.
+struct MeasurableWeigher[K, V] {
+  overhead : Int64
+  _phantom : (K, V)?
+}
+
+///|
+pub fn[K, V] MeasurableWeigher::new(
+  overhead~ : Int64 = 0L,
+) -> MeasurableWeigher[K, V] {
+  { overhead, _phantom: None, }
+}
+
+///|
+pub fn[K, V : Measurable] MeasurableWeigher::weight(
+  self : MeasurableWeigher[K, V],
+  _key : K,
+  value : V,
+) -> Int64 {
+  self.overhead + Measurable::byte_weight(value)
+}
+
+///|
+/// Rigid-head handle pairing a bounded `Lru[K, V]` with a deterministic
+/// `(K, V) -> Int64` byte-weighing closure. Used directly by pure MoonBit
+/// callers and as an ambient `using`/`given` capability in `lru/row`.
+struct WeightedCache[K, V] {
+  cache : Lru[K, V]
+  weight_fn : (K, V) -> Int64
+}
+
+///|
+/// Constructs a `WeightedCache` pairing `cache` and `weight_fn`.
+pub fn[K, V] WeightedCache::new(
+  cache : Lru[K, V],
+  weight_fn : (K, V) -> Int64,
+) -> WeightedCache[K, V] {
+  { cache, weight_fn, }
+}
+
+///|
+pub fn[K, V] WeightedCache::cache(self : WeightedCache[K, V]) -> Lru[K, V] {
+  self.cache
+}
+
+///|
+/// Computes the byte weight of `(key, value)` via the bound weigher closure.
+pub fn[K, V] WeightedCache::weight(
+  self : WeightedCache[K, V],
+  key : K,
+  value : V,
+) -> Int64 {
+  (self.weight_fn)(key, value)
+}
+
+///|
+/// Inserts `key -> value` into the underlying `Lru` using the bound weigher.
+pub fn[K : Eq + Hash, V] WeightedCache::put(
+  self : WeightedCache[K, V],
+  key : K,
+  value : V,
+) -> PutOutcome[V] {
+  let bytes = (self.weight_fn)(key, value)
+  self.cache.put(key, value, bytes~)
+}
+
+///|
+/// Error-polymorphic (`raise?`) memoized lookup-or-compute using the bound
+/// weigher.
+pub fn[K : Eq + Hash, V] WeightedCache::get_or_compute(
+  self : WeightedCache[K, V],
+  key : K,
+  compute : (K) -> V raise?,
+) -> V raise? {
+  match self.cache.get(key) {
+    Some(v) => v
+    None => {
+      let v = compute(key)
+      let bytes = (self.weight_fn)(key, v)
+      let _ = self.cache.put(key, v, bytes~)
+      v
+    }
+  }
+}
+
+///|
+/// Fallible error-polymorphic (`raise?`) memoized lookup-or-compute.
+pub fn[K : Eq + Hash, V] WeightedCache::try_get_or_compute(
+  self : WeightedCache[K, V],
+  key : K,
+  compute : (K) -> V? raise?,
+) -> V? raise? {
+  match self.cache.get(key) {
+    Some(v) => Some(v)
+    None =>
+      match compute(key) {
+        Some(v) => {
+          let bytes = (self.weight_fn)(key, v)
+          let _ = self.cache.put(key, v, bytes~)
+          Some(v)
+        }
+        None => None
+      }
+  }
+}
+
+///|
+priv struct BucketHook {
+  oldest_seq : () -> UInt64?
+  evict_oldest : () -> Bool
+}
+
+///|
+/// Shared byte-budget coordinator across multiple heterogeneous `Bucket[K, V]`
+/// instances. Tracks the global `Int64` byte limit, live aggregate byte
+/// occupancy, a strictly monotonic logical clock for exact cross-bucket LRU
+/// ordering, registered bucket eviction hooks, and cumulative cross-bucket
+/// eviction counters.
+struct BudgetCoord {
+  mut max_bytes : Int64
+  mut total_bytes : Int64
+  mut clock : UInt64
+  mut cross_evictions : UInt64
+  mut cross_evicted_bytes : UInt64
+  hooks : Array[BucketHook]
+}
+
+///|
+/// Creates a shared byte-budget coordinator. Negative `max_bytes` clamps to `0`.
+pub fn BudgetCoord::new(max_bytes : Int64) -> BudgetCoord {
+  {
+    max_bytes: if max_bytes < 0L { 0L } else { max_bytes },
+    total_bytes: 0L,
+    clock: 0UL,
+    cross_evictions: 0UL,
+    cross_evicted_bytes: 0UL,
+    hooks: [],
+  }
+}
+
+///|
+fn BudgetCoord::next_seq(self : BudgetCoord) -> UInt64 {
+  self.clock += 1UL
+  self.clock
+}
+
+///|
+fn BudgetCoord::sub_bytes(self : BudgetCoord, amount : Int64) -> Unit {
+  if amount >= self.total_bytes {
+    self.total_bytes = 0L
+  } else {
+    self.total_bytes -= amount
+  }
+}
+
+///|
+pub fn BudgetCoord::set_max_bytes(
+  self : BudgetCoord,
+  max_bytes : Int64,
+) -> Unit {
+  self.max_bytes = if max_bytes < 0L { 0L } else { max_bytes }
+}
+
+///|
+pub fn BudgetCoord::max_bytes(self : BudgetCoord) -> Int64 {
+  self.max_bytes
+}
+
+///|
+pub fn BudgetCoord::total_bytes(self : BudgetCoord) -> Int64 {
+  self.total_bytes
+}
+
+///|
+pub fn BudgetCoord::remaining_bytes(self : BudgetCoord) -> Int64 {
+  if self.total_bytes >= self.max_bytes {
+    0L
+  } else {
+    self.max_bytes - self.total_bytes
+  }
+}
+
+///|
+pub fn BudgetCoord::cross_evictions(self : BudgetCoord) -> UInt64 {
+  self.cross_evictions
+}
+
+///|
+pub fn BudgetCoord::cross_evicted_bytes(self : BudgetCoord) -> UInt64 {
+  self.cross_evicted_bytes
+}
+
+///|
+pub fn BudgetCoord::reset_cross_stats(self : BudgetCoord) -> Unit {
+  self.cross_evictions = 0UL
+  self.cross_evicted_bytes = 0UL
+}
+
+///|
+/// Evicts the single globally least-recently-used entry across all buckets
+/// registered with this coordinator. Returns `true` if an entry was evicted.
+pub fn BudgetCoord::evict_one_oldest(self : BudgetCoord) -> Bool {
+  let mut best_idx = -1
+  let mut best_seq = 0UL
+  let mut has_best = false
+  for i in 0..<self.hooks.length() {
+    match (self.hooks[i].oldest_seq)() {
+      Some(seq) =>
+        if !has_best || seq < best_seq {
+          best_idx = i
+          best_seq = seq
+          has_best = true
+        }
+      None => ()
+    }
+  }
+  if best_idx < 0 { false } else { (self.hooks[best_idx].evict_oldest)() }
+}
+
+///|
+/// Repeatedly evicts the globally least-recently-used entry across all
+/// registered buckets until `extra_bytes <= max_bytes - total_bytes`,
+/// returning the count of evicted entries.
+pub fn BudgetCoord::evict_for(
+  self : BudgetCoord,
+  extra_bytes : Int64,
+) -> Int32 {
+  let mut evicted : Int32 = 0
+  while extra_bytes > self.max_bytes - self.total_bytes {
+    if self.evict_one_oldest() { evicted += 1 } else { break }
+  }
+  evicted
+}
+
+///|
+priv struct Stamped[V] {
+  value : V
+  mut seq : UInt64
+}
+
+///|
+/// A single typed cache bucket bound to a shared `BudgetCoord`, tagging each
+/// entry with a monotonic logical access timestamp for O(1) global LRU updates.
+struct Bucket[K, V] {
+  inner : Lru[K, Stamped[V]]
+  coord : BudgetCoord
+}
+
+///|
+/// Creates a bucket bound to `coord` with per-bucket `max_entries` and
+/// optional per-bucket `max_bytes` cap, registering it for coordinated global
+/// cross-bucket LRU eviction.
+pub fn[K : Eq + Hash, V] Bucket::new(
+  max_entries : Int32,
+  coord : BudgetCoord,
+  max_bytes~ : Int64 = MAX_BYTES_UNBOUNDED,
+) -> Bucket[K, V] {
+  let bucket : Bucket[K, V] = {
+    inner: Lru::new(max_entries, max_bytes~),
+    coord,
+  }
+  coord.hooks.push(
+    {
+      oldest_seq: fn() { bucket.oldest_seq() },
+      evict_oldest: fn() { bucket.evict_oldest_cross() },
+    },
+  )
+  bucket
+}
+
+///|
+/// Creates a bucket bound to the ambient `using (coord : BudgetCoord)`
+/// coordinator with `max_entries` and `max_bytes` caps.
+pub fn[K : Eq + Hash, V] open_bucket(
+  max_entries : Int32,
+  max_bytes : Int64,
+) using (coord : BudgetCoord) -> Bucket[K, V] {
+  Bucket::new(max_entries, coord, max_bytes~)
+}
+
+///|
+/// Looks up `key`, promoting it to MRU inside this bucket and stamping it with
+/// the latest global logical clock tick in O(1) without rehashing.
+pub fn[K : Eq + Hash, V] Bucket::get(self : Bucket[K, V], key : K) -> V? {
+  match self.inner.get(key) {
+    Some(st) => {
+      st.seq = self.coord.next_seq()
+      Some(st.value)
+    }
+    None => None
+  }
+}
+
+///|
+/// Peeks `key` without mutating order, counters, or global clock.
+pub fn[K : Eq + Hash, V] Bucket::peek(self : Bucket[K, V], key : K) -> V? {
+  match self.inner.peek(key) {
+    Some(st) => Some(st.value)
+    None => None
+  }
+}
+
+///|
+pub fn[K : Eq + Hash, V] Bucket::contains(
+  self : Bucket[K, V],
+  key : K,
+) -> Bool {
+  self.inner.contains(key)
+}
+
+///|
+pub fn[K : Eq + Hash, V] Bucket::entry_bytes(
+  self : Bucket[K, V],
+  key : K,
+) -> Int64? {
+  self.inner.entry_bytes(key)
+}
+
+///|
+/// Removes `key`, returning its value and crediting its bytes back to the
+/// shared `BudgetCoord`.
+pub fn[K : Eq + Hash, V] Bucket::pop(self : Bucket[K, V], key : K) -> V? {
+  let b = self.inner.entry_bytes(key).unwrap_or(0L)
+  match self.inner.pop(key) {
+    Some(st) => {
+      self.coord.sub_bytes(b)
+      Some(st.value)
+    }
+    None => None
+  }
+}
+
+///|
+/// Removes `key`, crediting freed bytes back to the shared `BudgetCoord`.
+pub fn[K : Eq + Hash, V] Bucket::remove(self : Bucket[K, V], key : K) -> Bool {
+  self.pop(key) is Some(_)
+}
+
+///|
+/// Returns the logical clock stamp of this bucket's least-recently-used entry,
+/// or `None` if the bucket is empty.
+fn[K, V] Bucket::oldest_seq(self : Bucket[K, V]) -> UInt64? {
+  match self.inner.peek_lru() {
+    Some((_, st)) => Some(st.seq)
+    None => None
+  }
+}
+
+///|
+/// Evicts this bucket's least-recently-used entry under cross-bucket global
+/// budget pressure, crediting its bytes back to `BudgetCoord` and recording a
+/// cross-bucket eviction.
+fn[K : Eq + Hash, V] Bucket::evict_oldest_cross(self : Bucket[K, V]) -> Bool {
+  match self.inner.peek_lru() {
+    Some((k, _)) => {
+      let b = self.inner.entry_bytes(k).unwrap_or(0L)
+      let _ = self.inner.pop_lru()
+      self.coord.sub_bytes(b)
+      self.coord.cross_evictions += 1UL
+      self.coord.cross_evicted_bytes += b.reinterpret_as_uint64()
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Clears all entries in this bucket and credits its live bytes back to
+/// `BudgetCoord`.
+pub fn[K, V] Bucket::clear(self : Bucket[K, V]) -> Unit {
+  let b = self.inner.bytes()
+  self.inner.clear()
+  self.coord.sub_bytes(b)
+}
+
+///|
+pub fn[K : Eq + Hash, V] Bucket::compact(self : Bucket[K, V]) -> Unit {
+  self.inner.compact()
+}
+
+///|
+pub fn[K, V] Bucket::reset_stats(self : Bucket[K, V]) -> Unit {
+  self.inner.reset_stats()
+}
+
+///|
+pub fn[K, V] Bucket::stats(self : Bucket[K, V]) -> Stats {
+  self.inner.stats()
+}
+
+///|
+pub fn[K, V] Bucket::length(self : Bucket[K, V]) -> Int32 {
+  self.inner.length()
+}
+
+///|
+pub fn[K, V] Bucket::bytes(self : Bucket[K, V]) -> Int64 {
+  self.inner.bytes()
+}
+
+///|
+pub fn[K, V] Bucket::is_empty(self : Bucket[K, V]) -> Bool {
+  self.inner.is_empty()
+}
+
+///|
+pub fn[K, V] Bucket::max_entries(self : Bucket[K, V]) -> Int32 {
+  self.inner.max_entries()
+}
+
+///|
+pub fn[K, V] Bucket::max_bytes(self : Bucket[K, V]) -> Int64 {
+  self.inner.max_bytes()
+}
+
+///|
+/// Atomically inserts or replaces `key -> value` consuming `bytes` inside this
+/// bucket under both its per-bucket limits (`max_entries`, `max_bytes`) and the
+/// shared `BudgetCoord::max_bytes` limit.
+///
+/// Local bucket evictions (`max_entries` and per-bucket `max_bytes`) run and
+/// credit `coord.total_bytes` BEFORE global cross-bucket eviction runs, so a
+/// tightly capped bucket never unnecessarily evicts sibling buckets.
+pub fn[K : Eq + Hash, V] Bucket::put(
+  self : Bucket[K, V],
+  key : K,
+  value : V,
+  bytes~ : Int64 = 0L,
+) -> PutOutcome[V] {
+  let orig_cap = self.inner.max_entries()
+  let orig_max_bytes = self.inner.max_bytes()
+  if bytes < 0L ||
+    bytes > self.coord.max_bytes ||
+    orig_cap <= 0 ||
+    bytes > orig_max_bytes {
+    return Rejected
+  }
+  let global_extra = match self.inner.peek(key) {
+    Some(st) => {
+      let existing = self.inner.entry_bytes(key).unwrap_or(0L)
+      self.inner.touch(key)
+      st.seq = self.coord.next_seq()
+      let extra = if bytes > existing { bytes - existing } else { 0L }
+      if extra > 0L && extra > orig_max_bytes - self.inner.bytes() {
+        let before = self.inner.bytes()
+        let _ = self.inner.resize(max_bytes=orig_max_bytes - extra)
+        let _ = self.inner.resize(max_bytes=orig_max_bytes)
+        let after = self.inner.bytes()
+        self.coord.sub_bytes(before - after)
+      }
+      extra
+    }
+    None => {
+      let need_entry = self.inner.length() >= orig_cap && !self.inner.is_empty()
+      let need_bytes = bytes > orig_max_bytes - self.inner.bytes()
+      if need_entry || need_bytes {
+        let target_cap = if need_entry { orig_cap - 1 } else { orig_cap }
+        let target_bytes = if need_bytes {
+          orig_max_bytes - bytes
+        } else {
+          orig_max_bytes
+        }
+        let before = self.inner.bytes()
+        let _ = self.inner.resize(
+          max_entries=target_cap,
+          max_bytes=target_bytes,
+        )
+        let _ = self.inner.resize(
+          max_entries=orig_cap,
+          max_bytes=orig_max_bytes,
+        )
+        let after = self.inner.bytes()
+        self.coord.sub_bytes(before - after)
+      }
+      bytes
+    }
+  }
+  if global_extra > 0L {
+    let _ = self.coord.evict_for(global_extra)
+  }
+  let before = self.inner.bytes()
+  let stamped : Stamped[V] = { value, seq: self.coord.next_seq(), }
+  let raw = self.inner.put(key, stamped, bytes~)
+  let after = self.inner.bytes()
+  if after >= before {
+    self.coord.total_bytes += after - before
+  } else {
+    self.coord.sub_bytes(before - after)
+  }
+  match raw {
+    Inserted => .Inserted
+    Replaced(old) => .Replaced(old.value)
+    Rejected => .Rejected
+  }
+}
+
+///|
+/// Aggregate point-in-time summary across every bucket in a coordinated
+/// multi-bucket cache.
+#derive(Eq, Debug)
+pub(all) struct RowSummary {
+  bucket_count : Int32
+  entries : Int32
+  bytes : Int64
+  max_bytes : Int64
+  hits : UInt64
+  misses : UInt64
+  bucket_evictions : UInt64
+  cross_evictions : UInt64
+  cross_evicted_bytes : UInt64
+}
+
+///|
+pub fn RowSummary::total_evictions(self : RowSummary) -> UInt64 {
+  self.bucket_evictions + self.cross_evictions
+}
+
+///|
+pub fn RowSummary::hit_rate(self : RowSummary) -> Double {
+  let total = self.hits + self.misses
+  if total == 0UL {
+    0.0
+  } else {
+    self.hits.to_double() |> h => { h / total.to_double() }
+  }
+}
+
+///|
+pub fn RowSummary::summary(self : RowSummary) -> String {
+  @fmt.format!(
+    "buckets={} entries={} bytes={}/{} hits={} misses={} evictions={} (cross={})",
+    self.bucket_count,
+    self.entries,
+    self.bytes,
+    self.max_bytes,
+    self.hits,
+    self.misses,
+    self.total_evictions(),
+    self.cross_evictions,
+  )
+}
+
+///|
+const FNV_OFFSET_BASIS : UInt64 = 0xcbf2_9ce4_8422_2325UL
+
+///|
+const FNV_PRIME : UInt64 = 0x0000_0100_0000_01b3UL
+
+///|
+/// Collision-free, domain-separated canonical key encoder pairing an
+/// incremental 64-bit FNV-1a fingerprint with an exact length-prefixed byte
+/// stream so distinct field boundaries (`("ab", "c")` vs `("a", "bc")`) never
+/// alias.
+struct KeyEncoder {
+  buf : Array[Byte]
+  mut hash : UInt64
+}
+
+///|
+pub fn KeyEncoder::new() -> KeyEncoder {
+  { buf: [], hash: FNV_OFFSET_BASIS, }
+}
+
+///|
+pub fn KeyEncoder::write_byte(self : KeyEncoder, b : Byte) -> Unit {
+  self.buf.push(b)
+  self.hash = (self.hash ^ b.to_uint64()) * FNV_PRIME
+}
+
+///|
+pub fn KeyEncoder::write_u32(self : KeyEncoder, n : UInt32) -> Unit {
+  self.write_byte((n & 0xFFU).to_byte())
+  self.write_byte(((n >> 8) & 0xFFU).to_byte())
+  self.write_byte(((n >> 16) & 0xFFU).to_byte())
+  self.write_byte(((n >> 24) & 0xFFU).to_byte())
+}
+
+///|
+pub fn KeyEncoder::write_u64(self : KeyEncoder, n : UInt64) -> Unit {
+  self.write_u32((n & 0xFFFF_FFFFUL).to_uint())
+  self.write_u32(((n >> 32) & 0xFFFF_FFFFUL).to_uint())
+}
+
+///|
+pub fn KeyEncoder::write_label(self : KeyEncoder, name : String) -> Unit {
+  self.write_byte(b'\xF0')
+  self.write_u32(name.length().reinterpret_as_uint())
+  for i in 0..<name.length() {
+    let cu = name.code_unit_at(i).to_uint()
+    self.write_byte((cu & 0xFFU).to_byte())
+    self.write_byte(((cu >> 8) & 0xFFU).to_byte())
+  }
+}
+
+///|
+/// Canonical composite key produced from any `NamedTuple`, `Tuple`, or
+/// accessible `pub(all) struct` whose fields satisfy `CacheKey`.
+#derive(Eq, Debug)
+pub struct CompositeKey {
+  fingerprint : UInt64
+  payload : Bytes
+}
+
+///|
+pub impl Hash for CompositeKey with hash_combine(self, hasher) {
+  hasher.combine_uint64(self.fingerprint)
+}
+
+///|
+pub fn KeyEncoder::finish(self : KeyEncoder) -> CompositeKey {
+  { fingerprint: self.hash, payload: Bytes::from_array(self.buf), }
+}
+
+///|
+/// Standard MoonBit trait for scalar and container types that can participate
+/// as fields in a zero-boilerplate structural `CompositeKey` via
+/// `All[R, CacheKey]` / `All[FromStruct[T], CacheKey]` in `lru/row`.
+pub(open) trait CacheKey {
+  encode_key(Self, KeyEncoder) -> Unit
+}
+
+///|
+pub impl CacheKey for Unit with encode_key(_self, enc) {
+  enc.write_byte(b'\x01')
+}
+
+///|
+pub impl CacheKey for Bool with encode_key(self, enc) {
+  enc.write_byte(b'\x02')
+  enc.write_byte(if self { b'\x01' } else { b'\x00' })
+}
+
+///|
+pub impl CacheKey for Byte with encode_key(self, enc) {
+  enc.write_byte(b'\x03')
+  enc.write_byte(self)
+}
+
+///|
+pub impl CacheKey for Int16 with encode_key(self, enc) {
+  enc.write_byte(b'\x04')
+  let u = self.to_int().reinterpret_as_uint()
+  enc.write_byte((u & 0xFFU).to_byte())
+  enc.write_byte(((u >> 8) & 0xFFU).to_byte())
+}
+
+///|
+pub impl CacheKey for UInt16 with encode_key(self, enc) {
+  enc.write_byte(b'\x05')
+  let u = self.to_uint()
+  enc.write_byte((u & 0xFFU).to_byte())
+  enc.write_byte(((u >> 8) & 0xFFU).to_byte())
+}
+
+///|
+pub impl CacheKey for Int32 with encode_key(self, enc) {
+  enc.write_byte(b'\x06')
+  enc.write_u32(self.reinterpret_as_uint())
+}
+
+///|
+pub impl CacheKey for UInt32 with encode_key(self, enc) {
+  enc.write_byte(b'\x07')
+  enc.write_u32(self)
+}
+
+///|
+pub impl CacheKey for Int64 with encode_key(self, enc) {
+  enc.write_byte(b'\x08')
+  enc.write_u64(self.reinterpret_as_uint64())
+}
+
+///|
+pub impl CacheKey for UInt64 with encode_key(self, enc) {
+  enc.write_byte(b'\x09')
+  enc.write_u64(self)
+}
+
+///|
+pub impl CacheKey for Char with encode_key(self, enc) {
+  enc.write_byte(b'\x0A')
+  enc.write_u32(self.to_int().reinterpret_as_uint())
+}
+
+///|
+pub impl CacheKey for String with encode_key(self, enc) {
+  enc.write_byte(b'\x0B')
+  enc.write_u32(self.length().reinterpret_as_uint())
+  for i in 0..<self.length() {
+    let cu = self.code_unit_at(i).to_uint()
+    enc.write_byte((cu & 0xFFU).to_byte())
+    enc.write_byte(((cu >> 8) & 0xFFU).to_byte())
+  }
+}
+
+///|
+pub impl CacheKey for Bytes with encode_key(self, enc) {
+  enc.write_byte(b'\x0C')
+  enc.write_u32(self.length().reinterpret_as_uint())
+  for i in 0..<self.length() {
+    enc.write_byte(self[i])
+  }
+}
+
+///|
+pub impl[T : CacheKey] CacheKey for T? with encode_key(self, enc) {
+  enc.write_byte(b'\x0D')
+  match self {
+    None => enc.write_byte(b'\x00')
+    Some(v) => {
+      enc.write_byte(b'\x01')
+      CacheKey::encode_key(v, enc)
+    }
+  }
+}
+
+///|
+pub impl[T : CacheKey] CacheKey for Array[T] with encode_key(self, enc) {
+  enc.write_byte(b'\x0E')
+  enc.write_u32(self.length().reinterpret_as_uint())
+  for item in self {
+    CacheKey::encode_key(item, enc)
+  }
+}
+
+///|
+pub impl[T : CacheKey] CacheKey for FixedArray[T] with encode_key(self, enc) {
+  enc.write_byte(b'\x0F')
+  enc.write_u32(self.length().reinterpret_as_uint())
+  for item in self {
+    CacheKey::encode_key(item, enc)
+  }
+}

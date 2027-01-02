@@ -1,0 +1,131 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/lru/row"
+
+import {
+  "graft-contrib/lru",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[K : Eq + Hash, V] cached_get(K, @lru.Lru[K, V]) -> V?
+
+pub fn[K : Eq + Hash, V] cached_invalidate(K, @lru.Lru[K, V]) -> Bool
+
+pub fn[K : Eq + Hash, V] cached_peek(K, @lru.Lru[K, V]) -> V?
+
+pub fn[K, V] cached_stats(@lru.Lru[K, V]) -> @lru.Stats
+
+pub fn[K, V, Meta] evicting_capacity_slots(EvictingCache[K, V, Meta]) -> Int32
+
+pub fn[K, V, Meta] evicting_clear(EvictingCache[K, V, Meta]) -> Unit
+
+pub fn[K : Eq + Hash, V, Meta] evicting_compact(EvictingCache[K, V, Meta]) -> Unit
+
+pub fn[K : Eq + Hash, V, Meta] evicting_get(EvictingCache[K, V, Meta], K, @lru.LogicalClock) -> V?
+
+pub fn[K : Eq + Hash, V, Meta] evicting_peek(EvictingCache[K, V, Meta], K, @lru.LogicalClock) -> V?
+
+pub fn[K : Eq + Hash, V, Meta] evicting_purge_expired(EvictingCache[K, V, Meta], @lru.LogicalClock) -> Int32
+
+pub fn[K : Eq + Hash, V, Meta] evicting_put(EvictingCache[K, V, Meta], K, V, Int64, @lru.LogicalClock) -> @lru.PutOutcome[V]
+
+pub fn[K : Eq + Hash, V, Meta] evicting_remove(EvictingCache[K, V, Meta], K) -> Bool
+
+pub fn[K, V, Meta] evicting_stats(EvictingCache[K, V, Meta]) -> @lru.Stats
+
+pub fn[K : Eq + Hash, A, B] map_lru_values(@lru.Lru[K, A], (A) -> B) -> @lru.Lru[K, B]
+
+pub fn[A, B] map_outcome_values(@lru.PutOutcome[A], (A) -> B) -> @lru.PutOutcome[B]
+
+pub fn[K : Eq + Hash, A, B] map_sieve_values(@lru.Sieve[K, A], (A) -> B) -> @lru.Sieve[K, B]
+
+pub fn[K : Eq + Hash, V] memo_put(K, V, @lru.WeightedCache[K, V]) -> @lru.PutOutcome[V]
+
+pub fn[K : Eq + Hash, V] memoize(K, (K) -> V raise?, @lru.WeightedCache[K, V]) -> V raise?
+
+pub fn[K : Eq + Hash, V] try_memoize(K, (K) -> V? raise?, @lru.WeightedCache[K, V]) -> V? raise?
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type DecayingLfuEvictor
+pub fn DecayingLfuEvictor::admit(Self, Int64, UInt64, UInt64) -> (UInt64, UInt64)
+pub fn DecayingLfuEvictor::evict_cost(Self, (UInt64, UInt64), UInt64) -> (UInt64, UInt64)
+pub fn DecayingLfuEvictor::half_life(Self) -> UInt64
+pub fn DecayingLfuEvictor::is_expired(Self, (UInt64, UInt64), UInt64) -> Bool
+pub fn DecayingLfuEvictor::max_freq(Self) -> UInt64
+pub fn DecayingLfuEvictor::new(max_freq? : UInt64, half_life? : UInt64) -> Self
+pub fn DecayingLfuEvictor::on_hit(Self, (UInt64, UInt64), UInt64, UInt64) -> (UInt64, UInt64)
+pub fn DecayingLfuEvictor::prefers_evict(Self, (UInt64, UInt64), (UInt64, UInt64)) -> Bool
+
+type EvictingCache[K, V, Meta]
+
+type FixedStore[K, V]
+pub fn[K, V] FixedStore::capacity(Self[K, V]) -> Int32
+pub fn[K, V] FixedStore::clear(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] FixedStore::get(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] FixedStore::peek(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] FixedStore::put(Self[K, V], K, V, Int64) -> @lru.PutOutcome[V]
+pub fn[K : Eq + Hash, V] FixedStore::remove(Self[K, V], K) -> Bool
+pub fn[K, V] FixedStore::stats(Self[K, V]) -> @lru.Stats
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LfuEvictor {
+}
+pub fn LfuEvictor::admit(Self, Int64, UInt64, UInt64) -> (UInt64, UInt64)
+pub fn LfuEvictor::evict_cost(Self, (UInt64, UInt64), UInt64) -> (UInt64, UInt64)
+pub fn LfuEvictor::is_expired(Self, (UInt64, UInt64), UInt64) -> Bool
+pub fn LfuEvictor::on_hit(Self, (UInt64, UInt64), UInt64, UInt64) -> (UInt64, UInt64)
+pub fn LfuEvictor::prefers_evict(Self, (UInt64, UInt64), (UInt64, UInt64)) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LruEvictor {
+}
+pub fn LruEvictor::admit(Self, Int64, UInt64, UInt64) -> UInt64
+pub fn LruEvictor::evict_cost(Self, UInt64, UInt64) -> UInt64
+pub fn LruEvictor::is_expired(Self, UInt64, UInt64) -> Bool
+pub fn LruEvictor::on_hit(Self, UInt64, UInt64, UInt64) -> UInt64
+pub fn LruEvictor::prefers_evict(Self, UInt64, UInt64) -> Bool
+
+pub(all) struct RowCacheStore[B] {
+  budget : @lru.BudgetCoord
+  buckets : B
+}
+
+type ShardedStore[K, V]
+pub fn[K, V] ShardedStore::clear(Self[K, V]) -> Unit
+pub fn[K : Eq + Hash, V] ShardedStore::compact(Self[K, V]) -> Unit
+pub fn[K, V] ShardedStore::distribution(Self[K, V]) -> Array[Int32]
+pub fn[K : Eq + Hash, V] ShardedStore::get(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] ShardedStore::get_or_insert(Self[K, V], K, () -> (V, Int64) raise?) -> V raise?
+pub fn[K : Eq + Hash, V] ShardedStore::peek(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] ShardedStore::put(Self[K, V], K, V, Int64) -> @lru.PutOutcome[V]
+pub fn[K : Eq + Hash, V] ShardedStore::remove(Self[K, V], K) -> Bool
+pub fn[K, V] ShardedStore::shard_count(Self[K, V]) -> Int32
+pub fn[K : Hash, V] ShardedStore::shard_index(Self[K, V], K) -> Int32
+pub fn[K, V] ShardedStore::stats(Self[K, V]) -> @lru.Stats
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TtlEvictor {
+  ttl : UInt64
+}
+pub fn TtlEvictor::admit(Self, Int64, UInt64, UInt64) -> (UInt64, UInt64, Int64)
+pub fn TtlEvictor::evict_cost(Self, (UInt64, UInt64, Int64), UInt64) -> (UInt64, UInt64)
+pub fn TtlEvictor::is_expired(Self, (UInt64, UInt64, Int64), UInt64) -> Bool
+pub fn TtlEvictor::new(UInt64) -> Self
+pub fn TtlEvictor::on_hit(Self, (UInt64, UInt64, Int64), UInt64, UInt64) -> (UInt64, UInt64, Int64)
+pub fn TtlEvictor::prefers_evict(Self, (UInt64, UInt64), (UInt64, UInt64)) -> Bool
+
+// Type aliases
+pub type DecayingLfuCost = (UInt64, UInt64)
+
+pub type DecayingLfuMeta = (UInt64, UInt64)
+
+pub type LfuMeta = (UInt64, UInt64)
+
+pub type TtlCost = (UInt64, UInt64)
+
+pub type TtlMeta = (UInt64, UInt64, Int64)
+
+// Traits
